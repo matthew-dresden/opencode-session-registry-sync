@@ -53,10 +53,35 @@
  *   shape. The nested `info: Session` payload from the 2.0.x SDK types and
  *   the V1 `properties.info` shape are tolerated as fallbacks.
  *
- * Failure discipline mirrors the git plugin: per-event registry failures are
- * logged and skipped (registry sync is non-essential hygiene, the 24h TTL
- * is the backstop), while tool-level failures return readable error strings
- * and never throw into the host.
+ * Failure discipline: runtime failures never throw into the host
+ * (handleSessionEvent returns null and logs `sync:fail`; tool-level failures
+ * return readable error strings). The one exception is configuration: an
+ * invalid operator-supplied environment value (heartbeat or stream knobs)
+ * fails plugin startup with a ConfigError; startup also fails, with a plain
+ * Error, when no state dir can be resolved (neither XDG_STATE_HOME nor HOME
+ * set). Conditions that impair sync or its diagnostics are also surfaced
+ * loudly to the operator: one
+ * `session-registry-sync: DEGRADED <code>: <detail>` stderr line per
+ * transition and a WARNING banner prepended to every `find_session` result
+ * (SyncHealth keeps the active conditions in process; its snapshot is
+ * internal, used for the banner and tests). The conditions are
+ * `event-stream-dead` (the event subscription failed more than the retry
+ * budget allows, or the loop crashed unexpectedly; never clears until the
+ * opencode session restarts), `registry-unreadable` (the registry file is
+ * corrupt or cannot be read during event sync, find_session or the inbox
+ * read; the plugin never overwrites it; clears on the next successful
+ * registry read) and `log-sink-failed` (the diagnostic log cannot be written;
+ * clears on the next successful append). A dropped event stream is
+ * resubscribed with backoff before it is declared dead. If a loud channel
+ * itself fails (a throwing stderr writer or log sink handler) a last-resort
+ * `session-registry-sync: ERROR ...` line goes straight to process stderr.
+ *
+ * Not yet covered by the loud channels (best-effort, a later change
+ * addresses them): registry write failures during event sync and auto-title
+ * or session-enrichment failures are logged only; the inbox directory
+ * listing, request-file read and response write failures are not surfaced.
+ * Cause tokens and embedded paths in loud output are sanitized (allowlisted
+ * tokens, escaped control characters) so no value can forge or split a line.
  */
 
 import { randomUUID } from "node:crypto"
@@ -93,6 +118,34 @@ const RESPONSE_POLL_MS = 500
  * an invalid value fails plugin startup with a ConfigError).
  */
 const DEFAULT_HEARTBEAT_MS = 60 * 60 * 1000
+
+/**
+ * Consecutive failed event-stream attempts tolerated before the stream is
+ * declared dead. Override with SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES
+ * (integer >= 0; an invalid value fails plugin startup with a ConfigError).
+ */
+const DEFAULT_STREAM_MAX_RETRIES = 5
+
+/**
+ * Base backoff (ms) between event-stream resubscribe attempts; attempt N
+ * waits N * this value. Override with SESSION_REGISTRY_SYNC_STREAM_RETRY_MS
+ * (integer >= 0; an invalid value fails plugin startup with a ConfigError).
+ */
+const DEFAULT_STREAM_RETRY_MS = 1000
+
+/**
+ * Health window (ms): a stream that stayed alive at least this long before
+ * failing resets the consecutive-failure counter; a shorter-lived stream
+ * (even one that delivered events) keeps accumulating, so a flapping stream
+ * is eventually declared dead instead of hot-looping. Override with
+ * SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS (integer >= 1; an invalid value
+ * fails plugin startup with a ConfigError).
+ */
+const DEFAULT_STREAM_HEALTHY_MS = 60_000
+
+const STREAM_MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
+const STREAM_RETRY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_RETRY_MS"
+const STREAM_HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
 
 /** renamedFrom trail is capped; oldest names fall off first. */
 const RENAMED_FROM_LIMIT = 10
@@ -166,6 +219,30 @@ export function readIntegerEnv(
 export function heartbeatMs(env: NodeJS.ProcessEnv = process.env): number {
   return readIntegerEnv(env, "SESSION_REGISTRY_SYNC_HEARTBEAT_MS", {
     defaultValue: DEFAULT_HEARTBEAT_MS,
+    min: 1,
+  })
+}
+
+/** Event-stream retry budget; an invalid SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES throws ConfigError. */
+export function streamMaxRetries(env: NodeJS.ProcessEnv = process.env): number {
+  return readIntegerEnv(env, STREAM_MAX_RETRIES_VAR, {
+    defaultValue: DEFAULT_STREAM_MAX_RETRIES,
+    min: 0,
+  })
+}
+
+/** Event-stream base backoff; an invalid SESSION_REGISTRY_SYNC_STREAM_RETRY_MS throws ConfigError. */
+export function streamRetryMs(env: NodeJS.ProcessEnv = process.env): number {
+  return readIntegerEnv(env, STREAM_RETRY_MS_VAR, {
+    defaultValue: DEFAULT_STREAM_RETRY_MS,
+    min: 0,
+  })
+}
+
+/** Stream health window; an invalid SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS throws ConfigError. */
+export function streamHealthyMs(env: NodeJS.ProcessEnv = process.env): number {
+  return readIntegerEnv(env, STREAM_HEALTHY_MS_VAR, {
+    defaultValue: DEFAULT_STREAM_HEALTHY_MS,
     min: 1,
   })
 }
@@ -286,20 +363,197 @@ export interface SyncToolDefinition {
 }
 
 // ---------------------------------------------------------------------------
-// Structured log (append-only, never throws into the host).
+// Sync health: the loud channels for conditions that impair sync or its diagnostics.
+// ---------------------------------------------------------------------------
+
+export type DegradedCode = "event-stream-dead" | "registry-unreadable" | "log-sink-failed"
+
+export interface DegradedCondition {
+  code: DegradedCode
+  /** Epoch ms when the condition first became degraded. */
+  since: number
+  /** Component, failing path/input, cause and remediation only (never content or secrets). */
+  detail: string
+}
+
+/**
+ * In-process registry of active degraded conditions. `report` is idempotent
+ * per code and returns true only when the condition newly becomes degraded,
+ * so callers emit exactly one stderr line per transition.
+ */
+export class SyncHealth {
+  private readonly active = new Map<DegradedCode, { since: number; detail: string }>()
+
+  report(code: DegradedCode, detail: string): boolean {
+    if (this.active.has(code)) return false
+    this.active.set(code, { since: Date.now(), detail })
+    return true
+  }
+
+  clear(code: DegradedCode): void {
+    this.active.delete(code)
+  }
+
+  snapshot(): DegradedCondition[] {
+    return [...this.active].map(([code, state]) => ({ code, since: state.since, detail: state.detail }))
+  }
+}
+
+/** Writes one line (no trailing newline in `line`) to the operator-visible stderr. */
+export type StderrWriter = (line: string) => void
+
+export const defaultStderr: StderrWriter = (line) => {
+  process.stderr.write(`${line}\n`)
+}
+
+export interface HealthChannels {
+  health: SyncHealth
+  stderr: StderrWriter
+}
+
+// Sanitizer shared by every string that reaches a stderr line, a health
+// detail, the banner or a log cause field: cause tokens must match an
+// allowlist (otherwise the fixed token), and embedded paths have control
+// characters escaped so no value can forge or split a loud line.
+const CAUSE_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
+const UNKNOWN_CAUSE_TOKEN = "unknown"
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g
+
+/** Allowlisted cause token, or `unknown`. */
+function causeToken(raw: unknown): string {
+  return typeof raw === "string" && CAUSE_TOKEN_PATTERN.test(raw) ? raw : UNKNOWN_CAUSE_TOKEN
+}
+
+/** Escape control characters as \uXXXX so the text stays on one line. */
+function escapeControl(text: string): string {
+  return text.replace(CONTROL_CHARS, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)
+}
+
+/** errno code when present (EACCES, EISDIR...), otherwise the error class name; always allowlisted. */
+function errnoOrName(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code
+  if (typeof code === "string" && code.length > 0) return causeToken(code)
+  return causeToken(err instanceof Error ? err.name : typeof err)
+}
+
+const LAST_RESORT_REMEDIATION =
+  "diagnostics or alerts may be lost; check the stderr stream and the log sink of the opencode process"
+
+/**
+ * Last-resort direct stderr line for when a loud channel itself fails. It
+ * carries the component, an allowlisted cause token and a remediation only.
+ * If process stderr itself throws there is no channel left to report to, so
+ * that final failure is the one place it cannot be surfaced.
+ */
+function lastResortStderr(what: string, cause: unknown): void {
+  try {
+    process.stderr.write(
+      `${PLUGIN_ID}: ERROR ${what} (cause ${errnoOrName(cause)}); ${LAST_RESORT_REMEDIATION}\n`,
+    )
+  } catch {
+    // Nothing is left to report to: stderr is the last channel.
+  }
+}
+
+/**
+ * Mark a condition degraded; emits the stderr line only on a new transition.
+ * The detail is forced onto one line (control characters escaped) and a
+ * throwing stderr writer is reported through the last resort instead of
+ * propagating into the caller; the health condition is recorded first so the
+ * banner channel still shows it.
+ */
+function reportDegraded(channels: HealthChannels, code: DegradedCode, detail: string): void {
+  const safeDetail = escapeControl(detail)
+  if (!channels.health.report(code, safeDetail)) return
+  try {
+    channels.stderr(`${PLUGIN_ID}: DEGRADED ${code}: ${safeDetail}`)
+  } catch (err: unknown) {
+    lastResortStderr("stderr writer failed", err)
+  }
+}
+
+/** One WARNING line per active condition plus a blank line; empty when healthy. */
+function degradedBanner(health: SyncHealth): string {
+  const lines = health
+    .snapshot()
+    .map(
+      (c) =>
+        `WARNING: ${PLUGIN_ID} degraded (${c.code}, since ${new Date(c.since).toISOString()}): ${c.detail}`,
+    )
+  return lines.length > 0 ? `${lines.join("\n")}\n\n` : ""
+}
+
+// ---------------------------------------------------------------------------
+// Structured log (append-only, never throws into the host, never silent).
 // ---------------------------------------------------------------------------
 
 export type LogFn = (event: string, fields?: Record<string, unknown>) => void
 
-function createLogger(stateDir: string): LogFn {
+/** Receives log-write outcomes so a dead log is reported instead of swallowed. */
+export interface LogSink {
+  onFailure(err: unknown, path: string): void
+  onSuccess?(): void
+}
+
+export type Logger = LogFn & {
+  /** Resolves when every queued append has settled (deterministic test seam). */
+  idle(): Promise<void>
+}
+
+/**
+ * Appends are serialized on one chain so lines keep call order and a failure
+ * streak is well defined. A failed mkdir/append invokes `sink.onFailure`; a
+ * successful append invokes `sink.onSuccess`. The logger never throws into
+ * the caller, and a sink handler that throws is caught (last-resort stderr
+ * line, chain stays alive) so later writes still land and `idle()` resolves.
+ */
+export function createLogger(stateDir: string, sink: LogSink): Logger {
   const path = join(stateDir, LOG_FILENAME)
-  return (event, fields) => {
-    const line =
-      JSON.stringify({ ts: new Date().toISOString(), event, ...fields }) + "\n"
-    void fs
-      .mkdir(stateDir, { recursive: true })
-      .then(() => fs.appendFile(path, line, "utf8"))
-      .catch(() => {})
+  let tail: Promise<void> = Promise.resolve()
+  // True while the sink's own handlers keep throwing: the last-resort stderr
+  // line is emitted once per such streak, not once per log line.
+  let handlerFailing = false
+  const write = async (event: string, fields: Record<string, unknown> | undefined): Promise<void> => {
+    let writeFailure: { err: unknown } | undefined
+    try {
+      const line = JSON.stringify({ ts: new Date().toISOString(), event, ...fields }) + "\n"
+      await fs.mkdir(stateDir, { recursive: true })
+      await fs.appendFile(path, line, "utf8")
+    } catch (err: unknown) {
+      writeFailure = { err }
+    }
+    try {
+      if (writeFailure) sink.onFailure(writeFailure.err, path)
+      else sink.onSuccess?.()
+      handlerFailing = false
+    } catch (handlerErr: unknown) {
+      // A throwing sink must neither poison the chain nor be silent.
+      if (!handlerFailing) {
+        handlerFailing = true
+        lastResortStderr("log sink handler failed", handlerErr)
+      }
+    }
+  }
+  const log: LogFn = (event, fields) => {
+    tail = tail.then(() => write(event, fields))
+  }
+  return Object.assign(log, { idle: () => tail })
+}
+
+/** Sink that reports a failed log write through stderr + health, once per failure streak. */
+export function createLogSink(channels: HealthChannels): LogSink {
+  return {
+    onFailure(err, path) {
+      reportDegraded(
+        channels,
+        "log-sink-failed",
+        `${PLUGIN_ID}: cannot write log file ${path} (${errnoOrName(err)}); diagnostics are being lost. ` +
+          "Check permissions and free disk space of the state dir.",
+      )
+    },
+    onSuccess() {
+      channels.health.clear("log-sink-failed")
+    },
   }
 }
 
@@ -314,7 +568,61 @@ function emptyRegistry(): Registry {
   return { version: REGISTRY_SCHEMA_VERSION, sessions: {} }
 }
 
-/** ENOENT -> empty registry; invalid JSON / wrong shape -> throw "corrupt". */
+export type RegistryCorruptCause =
+  | "invalid JSON"
+  | "root is not an object"
+  | "unknown schema version"
+  | "sessions is not an object"
+
+const REGISTRY_CORRUPT_REMEDIATION =
+  "inspect or repair the file, or remove it to start from an empty registry; the plugin never overwrites a corrupt registry"
+
+const REGISTRY_READ_REMEDIATION =
+  "check that the path is a readable regular file and that this process has permission to read it; the plugin does not modify it"
+
+/**
+ * The registry file exists but is not a valid `{ version: 1, sessions }`
+ * document. Carries path and cause class only: never file content, never the
+ * JSON.parse message, never the file's version value.
+ */
+export class RegistryCorruptError extends Error {
+  readonly component = PLUGIN_ID
+  readonly path: string
+  readonly causeClass: RegistryCorruptCause
+  readonly remediation = REGISTRY_CORRUPT_REMEDIATION
+
+  constructor(path: string, causeClass: RegistryCorruptCause) {
+    super(
+      `${PLUGIN_ID}: registry file ${escapeControl(path)} is corrupt (${causeClass}). ${REGISTRY_CORRUPT_REMEDIATION}`,
+    )
+    this.name = "RegistryCorruptError"
+    this.path = path
+    this.causeClass = causeClass
+  }
+}
+
+/** The registry file could not be read for a reason other than not existing. */
+export class RegistryReadError extends Error {
+  readonly component = PLUGIN_ID
+  readonly path: string
+  readonly code: string
+  readonly remediation = REGISTRY_READ_REMEDIATION
+
+  constructor(path: string, code: string) {
+    const safeCode = causeToken(code)
+    super(
+      `${PLUGIN_ID}: registry file ${escapeControl(path)} cannot be read (${safeCode}). ${REGISTRY_READ_REMEDIATION}`,
+    )
+    this.name = "RegistryReadError"
+    this.path = path
+    this.code = safeCode
+  }
+}
+
+/**
+ * ENOENT -> empty registry; other read errors -> RegistryReadError; invalid
+ * JSON / wrong shape -> RegistryCorruptError.
+ */
 export async function readRegistry(env: NodeJS.ProcessEnv = process.env): Promise<Registry> {
   const path = getRegistryPath(env)
   let raw: string
@@ -322,26 +630,23 @@ export async function readRegistry(env: NodeJS.ProcessEnv = process.env): Promis
     raw = await fs.readFile(path, "utf8")
   } catch (err: unknown) {
     if ((err as { code?: string })?.code === "ENOENT") return emptyRegistry()
-    throw err
+    throw new RegistryReadError(path, errnoOrName(err))
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err)
-    throw new Error(`Registry file at ${path} corrupt: invalid JSON (${msg})`)
+  } catch {
+    throw new RegistryCorruptError(path, "invalid JSON")
   }
   if (typeof parsed !== "object" || parsed === null) {
-    throw new Error(`Registry file at ${path} corrupt: root is not an object`)
+    throw new RegistryCorruptError(path, "root is not an object")
   }
   const candidate = parsed as { version?: unknown; sessions?: unknown }
   if (candidate.version !== REGISTRY_SCHEMA_VERSION) {
-    throw new Error(
-      `Registry file at ${path} corrupt: unknown schema version ${String(candidate.version)}`,
-    )
+    throw new RegistryCorruptError(path, "unknown schema version")
   }
   if (typeof candidate.sessions !== "object" || candidate.sessions === null) {
-    throw new Error(`Registry file at ${path} corrupt: sessions is not an object`)
+    throw new RegistryCorruptError(path, "sessions is not an object")
   }
   return {
     version: REGISTRY_SCHEMA_VERSION,
@@ -379,7 +684,7 @@ function mutate(mutator: (file: Registry) => Promise<Registry | undefined>): Pro
 // Event -> registry sync core (exported for the isolated validation harness).
 // ---------------------------------------------------------------------------
 
-export interface SyncDeps {
+export interface SyncDeps extends HealthChannels {
   daemonId: string
   deviceName: string
   log: LogFn
@@ -482,14 +787,15 @@ function mergedEntry(
   }
 }
 
+/**
+ * Current registry name for a session. Registry read failures propagate (a
+ * missing file is already an empty registry), so an unreadable registry
+ * stops the event before any title claiming or session enrichment runs.
+ */
 async function entryName(sessionId: string): Promise<string | undefined> {
-  try {
-    const file = await readRegistry()
-    const entry = file.sessions[sessionId]
-    return typeof entry?.name === "string" && entry.name.length > 0 ? entry.name : undefined
-  } catch {
-    return undefined
-  }
+  const file = await readRegistry()
+  const entry = file.sessions[sessionId]
+  return typeof entry?.name === "string" && entry.name.length > 0 ? entry.name : undefined
 }
 
 async function resolveUntitledName(
@@ -681,22 +987,57 @@ export async function handleSessionEvent(
   const extracted = extractSessionEvent(event)
   if (!extracted) return null
   try {
-    switch (extracted.kind) {
-      case "created":
-        return await applySessionCreated(extracted, deps)
-      case "updated":
-        return await applySessionUpdated(extracted, deps)
-      case "deleted":
-        return await applySessionDeleted(extracted.sessionId, deps)
-    }
+    const outcome = await applyExtractedEvent(extracted, deps)
+    deps.health.clear("registry-unreadable")
+    return outcome
   } catch (err: unknown) {
     deps.log("sync:fail", {
       kind: extracted.kind,
       sessionId: extracted.sessionId,
-      error: err instanceof Error ? err.message : String(err),
+      ...errorFields(err),
     })
+    if (err instanceof RegistryCorruptError || err instanceof RegistryReadError) {
+      reportDegraded(deps, "registry-unreadable", err.message)
+    }
     return null
   }
+}
+
+function applyExtractedEvent(
+  extracted: ExtractedSessionEvent,
+  deps: SyncDeps,
+): Promise<SyncEventOutcome> {
+  switch (extracted.kind) {
+    case "created":
+      return applySessionCreated(extracted, deps)
+    case "updated":
+      return applySessionUpdated(extracted, deps)
+    case "deleted":
+      return applySessionDeleted(extracted.sessionId, deps)
+  }
+}
+
+/** Structured log fields for a failure: typed registry errors expose path + cause, never content. */
+function errorFields(err: unknown): Record<string, unknown> {
+  if (err instanceof RegistryCorruptError) {
+    return {
+      error: err.name,
+      component: err.component,
+      path: err.path,
+      causeClass: err.causeClass,
+      remediation: err.remediation,
+    }
+  }
+  if (err instanceof RegistryReadError) {
+    return {
+      error: err.name,
+      component: err.component,
+      path: err.path,
+      code: err.code,
+      remediation: err.remediation,
+    }
+  }
+  return { error: err instanceof Error ? err.message : String(err) }
 }
 
 // ---------------------------------------------------------------------------
@@ -768,7 +1109,46 @@ function formatEntryBrief(e: RegistryEntry, now: number): string {
   return lines.join("\n")
 }
 
-function createFindSessionTool(deps: { log: LogFn }): SyncToolDefinition {
+/** Core lookup; throws on registry failures (the caller reports them). */
+async function findSessionContent(
+  rawName: string,
+  includeSelf: boolean,
+  selfSessionId: string,
+): Promise<string> {
+  const entries = await listLiveEntries()
+  const result = lookupByName(entries, rawName, includeSelf ? undefined : selfSessionId)
+  const now = Date.now()
+  if (result.status === "ok") {
+    const match = result.entries[0]
+    if (!match) return "find_session failed: internal, ok status without a match entry"
+    const prefix =
+      result.via === "renamedFrom"
+        ? `Match found (session was renamed; current name: "${match.name ?? "(unnamed)"}"):\n`
+        : "Match found:\n"
+    return `${prefix}${formatEntryBrief(match, now)}`
+  }
+  if (result.status === "ambiguous") {
+    const list = result.entries.map((e) => formatEntryBrief(e, now)).join("\n")
+    return (
+      `Ambiguous name "${rawName}" matches ${result.entries.length} sessions. ` +
+      `Pick one explicitly by sessionId, do not guess:\n${list}`
+    )
+  }
+  const nearList = result.near.length
+    ? result.near.map((e) => formatEntryBrief(e, now)).join("\n")
+    : result.allNames.length
+      ? result.allNames.slice(0, 20).map((n) => `- ${n}`).join("\n")
+      : "(no live sessions registered)"
+  return (
+    `No session named "${rawName}". ` +
+    (result.near.length ? "Near matches (verify before use):\n" : "Known live session names:\n") +
+    nearList
+  )
+}
+
+export function createFindSessionTool(
+  deps: Pick<SyncDeps, "log" | "health" | "stderr">,
+): SyncToolDefinition {
   return {
     name: "find_session",
     description:
@@ -797,45 +1177,18 @@ function createFindSessionTool(deps: { log: LogFn }): SyncToolDefinition {
     async execute(input, context) {
       const rawName = typeof input.name === "string" ? input.name : ""
       const includeSelf = input.includeSelf === true
+      let content: string
       try {
-        const entries = await listLiveEntries()
-        const result = lookupByName(entries, rawName, includeSelf ? undefined : context.sessionID)
-        const now = Date.now()
-        if (result.status === "ok") {
-          const match = result.entries[0]
-          if (!match) {
-            return { content: "find_session failed: internal, ok status without a match entry" }
-          }
-          const prefix =
-            result.via === "renamedFrom"
-              ? `Match found (session was renamed; current name: "${match.name ?? "(unnamed)"}"):\n`
-              : "Match found:\n"
-          return { content: `${prefix}${formatEntryBrief(match, now)}` }
-        }
-        if (result.status === "ambiguous") {
-          const list = result.entries.map((e) => formatEntryBrief(e, now)).join("\n")
-          return {
-            content:
-              `Ambiguous name "${rawName}" matches ${result.entries.length} sessions. ` +
-              `Pick one explicitly by sessionId, do not guess:\n${list}`,
-          }
-        }
-        const nearList = result.near.length
-          ? result.near.map((e) => formatEntryBrief(e, now)).join("\n")
-          : result.allNames.length
-            ? result.allNames.slice(0, 20).map((n) => `- ${n}`).join("\n")
-            : "(no live sessions registered)"
-        return {
-          content:
-            `No session named "${rawName}". ` +
-            (result.near.length ? "Near matches (verify before use):\n" : "Known live session names:\n") +
-            nearList,
-        }
+        content = await findSessionContent(rawName, includeSelf, context.sessionID)
+        deps.health.clear("registry-unreadable")
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err)
-        deps.log("find_session:fail", { error: msg })
-        return { content: `find_session failed: ${msg}` }
+        deps.log("find_session:fail", errorFields(err))
+        if (err instanceof RegistryCorruptError || err instanceof RegistryReadError) {
+          reportDegraded(deps, "registry-unreadable", err.message)
+        }
+        content = `find_session failed: ${err instanceof Error ? err.message : String(err)}`
       }
+      return { content: `${degradedBanner(deps.health)}${content}` }
     },
   }
 }
@@ -941,15 +1294,18 @@ async function askAndWaitForReply(
 
 // startInbox is exported as a test seam (the git plugin injects `env` for the
 // same reason): the validation harness exercises routing against a temp
-// registry without a live daemon.
+// registry without a live daemon. It returns the poll tick so tests drive
+// ticks deterministically instead of waiting on the interval.
 export function startInbox(
   ctx: SyncPluginContext,
   deps: SyncDeps,
   env: NodeJS.ProcessEnv,
   onDispose: (task: () => Promise<void>) => void,
-): void {
+): () => Promise<void> {
   const processing = new Set<string>()
   let disposed = false
+  // One log line per registry-read failure streak (a successful read ends it).
+  let registryReadFailing = false
   const tick = async (): Promise<void> => {
     if (disposed) return
     let files: string[]
@@ -973,10 +1329,16 @@ export function startInbox(
       let entry: RegistryEntry | undefined
       try {
         entry = (await readRegistry(env)).sessions[req.toSessionId]
+        registryReadFailing = false
+        deps.health.clear("registry-unreadable")
       } catch (err: unknown) {
-        deps.log("inbox:registry-read-fail", {
-          error: err instanceof Error ? err.message : String(err),
-        })
+        if (!registryReadFailing) {
+          registryReadFailing = true
+          deps.log("inbox:registry-read-fail", errorFields(err))
+        }
+        if (err instanceof RegistryCorruptError || err instanceof RegistryReadError) {
+          reportDegraded(deps, "registry-unreadable", err.message)
+        }
         continue
       }
       if (!entry?.daemonId || entry.daemonId !== deps.daemonId) continue
@@ -1010,6 +1372,124 @@ export function startInbox(
     disposed = true
     clearInterval(timer)
   })
+  return tick
+}
+
+// ---------------------------------------------------------------------------
+// Event loop: session.created / renamed / updated / deleted -> registry.
+// ---------------------------------------------------------------------------
+
+export interface EventLoopOptions {
+  /** Consecutive failed attempts tolerated before the stream is declared dead. */
+  maxRetries: number
+  /** Base backoff: failed attempt N waits `retryMs * N` before resubscribing. */
+  retryMs: number
+  /** A stream alive at least this long (ms) before failing resets the failure counter. */
+  healthyMs: number
+  /** Clock seam (default Date.now) so the health window is testable without sleeping. */
+  now?: () => number
+}
+
+/**
+ * Subscribe and sync until aborted. A throw from subscribe()/iteration, or a
+ * clean end of the stream while not aborted, is a stream failure: it is
+ * logged and the stream is resubscribed after `retryMs * attempt`. The
+ * consecutive-failure counter resets only when the stream that just failed
+ * had stayed alive at least `healthyMs` since its subscribe (delivering
+ * events does not count, so a stream that delivers one event and dies
+ * immediately keeps accumulating). After `maxRetries` consecutive failed
+ * attempts (so `maxRetries + 1` subscribes in total) the stream is declared
+ * dead through the loud channels and the loop stops. Abort always ends the
+ * loop quietly.
+ */
+export async function runEventLoop(
+  events: SyncPluginContext["event"],
+  deps: SyncDeps,
+  signal: AbortSignal,
+  options: EventLoopOptions,
+): Promise<void> {
+  const now = options.now ?? Date.now
+  let attempt = 0
+  while (!signal.aborted) {
+    let failure: { name: string; code?: string; cleanEnd: boolean }
+    const subscribedAt = now()
+    try {
+      for await (const event of events.subscribe({ signal })) {
+        if (signal.aborted) return
+        const outcome = await handleSessionEvent(event, deps)
+        if (outcome && outcome.action !== "skipped") {
+          deps.log(`event:${outcome.action}`, { sessionId: outcome.sessionId, name: outcome.name })
+        }
+      }
+      failure = { name: "clean-stream-end", cleanEnd: true }
+    } catch (err: unknown) {
+      const code = (err as { code?: unknown } | null)?.code
+      failure = {
+        name: causeToken(err instanceof Error ? err.name : typeof err),
+        code: typeof code === "string" ? causeToken(code) : undefined,
+        cleanEnd: false,
+      }
+    }
+    if (signal.aborted) return
+    if (now() - subscribedAt >= options.healthyMs) attempt = 0
+    attempt += 1
+    const exhausted = attempt > options.maxRetries
+    const retryInMs = exhausted ? undefined : options.retryMs * attempt
+    deps.log("event:stream-fail", {
+      error: failure.name,
+      code: failure.code,
+      attempt,
+      cleanEnd: failure.cleanEnd,
+      retryInMs,
+    })
+    if (retryInMs === undefined) {
+      deps.log("event:stream-dead", { attempts: attempt })
+      reportDegraded(
+        deps,
+        "event-stream-dead",
+        `${PLUGIN_ID}: event stream failed ${attempt} consecutive times (last: ${failure.code ?? failure.name}); ` +
+          "registry sync for created, renamed and deleted sessions is no longer running; " +
+          "restart the opencode session to resume sync.",
+      )
+      return
+    }
+    try {
+      await delay(retryInMs, signal)
+    } catch {
+      return
+    }
+  }
+}
+
+/**
+ * runEventLoop that never rejects: an unexpected loop failure (a bug or a
+ * throwing seam, not a stream failure, which the loop handles itself) is
+ * logged and reported as `event-stream-dead` through the loud channels
+ * instead of becoming an unhandled rejection.
+ */
+export async function superviseEventLoop(
+  events: SyncPluginContext["event"],
+  deps: SyncDeps,
+  signal: AbortSignal,
+  options: EventLoopOptions,
+): Promise<void> {
+  try {
+    await runEventLoop(events, deps, signal, options)
+  } catch (err: unknown) {
+    const cause = errnoOrName(err)
+    try {
+      deps.log("event:loop-crash", { error: cause })
+      reportDegraded(
+        deps,
+        "event-stream-dead",
+        `${PLUGIN_ID}: event loop crashed unexpectedly (${cause}); ` +
+          "registry sync for created, renamed and deleted sessions is no longer running; " +
+          "restart the opencode session to resume sync.",
+      )
+    } catch (reportErr: unknown) {
+      lastResortStderr("event loop failure report failed", reportErr)
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,11 +1500,19 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
   const ctx = rawCtx
   const env = process.env
   const stateDir = getStateDir(env)
+  const channels: HealthChannels = { health: new SyncHealth(), stderr: defaultStderr }
+  const logger = createLogger(stateDir, createLogSink(channels))
   const deps: SyncDeps = {
+    ...channels,
     daemonId: randomUUID(),
     deviceName: hostname(),
-    log: createLogger(stateDir),
+    log: logger,
     heartbeat: heartbeatMs(env),
+  }
+  const loopOptions: EventLoopOptions = {
+    maxRetries: streamMaxRetries(env),
+    retryMs: streamRetryMs(env),
+    healthyMs: streamHealthyMs(env),
   }
   const titleAttempts = new Set<string>()
   const sessionGet = ctx.session.get
@@ -1073,25 +1561,8 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
     disposeTasks.push(task)
   }
 
-  // Event loop: session.created / session.updated / session.deleted -> registry.
   const controller = new AbortController()
-  void (async () => {
-    try {
-      for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
-        if (controller.signal.aborted) return
-        const outcome = await handleSessionEvent(event, deps)
-        if (outcome && outcome.action !== "skipped") {
-          deps.log(`event:${outcome.action}`, { sessionId: outcome.sessionId, name: outcome.name })
-        }
-      }
-    } catch (err: unknown) {
-      if (!controller.signal.aborted) {
-        deps.log("event:stream-fail", {
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-    }
-  })()
+  void superviseEventLoop(ctx.event, deps, controller.signal, loopOptions)
   onDispose(async () => {
     controller.abort()
   })
@@ -1111,6 +1582,7 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
       })
     }
     deps.log("plugin:dispose")
+    await logger.idle()
   }
 }
 
