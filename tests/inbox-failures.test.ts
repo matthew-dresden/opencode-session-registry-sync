@@ -569,38 +569,103 @@ describe("request files are opened only when they are small regular files", () =
     assert.equal(w.logsNamed("inbox:request-invalid").length, 0)
   })
 
-  test("a file that grows after the size checks is read for at most cap + 1 bytes and is 'too large'", async () => {
-    const cap = 64
-    mkdirSync(messagesDir(), { recursive: true })
-    writeFileSync(reqPath("grow"), "x".repeat(cap * 8))
-    const target = reqPath("grow")
-    const claimCap = <T extends object>(stats: T): T => Object.create(stats, { size: { value: cap } }) as T
-    const originalLstat = fsPromises.lstat.bind(fsPromises)
-    mock.method(fsPromises, "lstat", async (path: string, ...rest: unknown[]) => {
-      const st = await originalLstat(path, ...(rest as []))
-      return String(path) === target ? claimCap(st) : st
-    })
-    let bytesRead = 0
-    const originalOpen = fsPromises.open.bind(fsPromises)
-    mock.method(fsPromises, "open", async (path: string, ...rest: unknown[]) => {
-      const handle = await originalOpen(path, ...(rest as []))
-      if (String(path) !== target) return handle
-      const realStat = handle.stat.bind(handle)
-      const realRead = handle.read.bind(handle) as (...args: unknown[]) => Promise<{ bytesRead: number }>
-      Object.assign(handle, {
-        stat: async () => claimCap(await realStat()),
-        read: async (...args: unknown[]) => {
-          const result = await realRead(...args)
-          bytesRead += result.bytesRead
-          return result
-        },
+  for (const handleStatLies of [true, false]) {
+    test(`a file that grows after the lstat is read for at most cap + 1 bytes and is 'too large' (fstat ${handleStatLies ? "also lies" : "is honest"})`, async () => {
+      const cap = 64
+      mkdirSync(messagesDir(), { recursive: true })
+      writeFileSync(reqPath("grow"), "x".repeat(cap * 8))
+      const target = reqPath("grow")
+      const claimCap = <T extends object>(stats: T): T => Object.create(stats, { size: { value: cap } }) as T
+      const originalLstat = fsPromises.lstat.bind(fsPromises)
+      mock.method(fsPromises, "lstat", async (path: string, ...rest: unknown[]) => {
+        const st = await originalLstat(path, ...(rest as []))
+        return String(path) === target ? claimCap(st) : st
       })
-      return handle
+      let bytesRead = 0
+      const originalOpen = fsPromises.open.bind(fsPromises)
+      mock.method(fsPromises, "open", async (path: string, ...rest: unknown[]) => {
+        const handle = await originalOpen(path, ...(rest as []))
+        if (String(path) !== target) return handle
+        const realStat = handle.stat.bind(handle)
+        const realRead = handle.read.bind(handle) as (...args: unknown[]) => Promise<{ bytesRead: number }>
+        Object.assign(handle, {
+          stat: async () => (handleStatLies ? claimCap(await realStat()) : realStat()),
+          read: async (...args: unknown[]) => {
+            const result = await realRead(...args)
+            bytesRead += result.bytesRead
+            return result
+          },
+        })
+        return handle
+      })
+      const w = startWatcher(parkedCtx(), { maxRequestBytes: cap })
+      await ticks(w, 2)
+      assert.equal(causeOf(w, "grow.req.json"), "too large")
+      assert.ok(bytesRead > 0 && bytesRead <= cap + 1, `read ${bytesRead} bytes, limit ${cap + 1}`)
     })
-    const w = startWatcher(parkedCtx(), { maxRequestBytes: cap })
-    await ticks(w, 2)
-    assert.equal(causeOf(w, "grow.req.json"), "too large")
-    assert.ok(bytesRead > 0 && bytesRead <= cap + 1, `read ${bytesRead} bytes, limit ${cap + 1}`)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// readBounded race-window defences: the lstat is made to lie, as if the entry
+// had been swapped after the lstat but before the open.
+// ---------------------------------------------------------------------------
+
+/** Make lstat report a regular file for `target` while the real entry is something else. */
+function lstatClaimsRegularFile(target: string): void {
+  const original = fsPromises.lstat.bind(fsPromises)
+  mock.method(fsPromises, "lstat", async (path: string, ...rest: unknown[]) => {
+    const st = await original(path, ...(rest as []))
+    return String(path) === target ? Object.create(st, { isFile: { value: () => true } }) : st
+  })
+}
+
+describe("an entry swapped after the lstat is still never blocked on, followed, or delivered", () => {
+  test("a FIFO that lstat claims is a regular file does not block the open and is 'not a regular file' (pins O_NONBLOCK and the fstat isFile check)", async () => {
+    mkdirSync(messagesDir(), { recursive: true })
+    const fifo = reqPath("swapped_fifo")
+    assert.equal(spawnSync("mkfifo", [fifo]).status, 0, "mkfifo must succeed")
+    lstatClaimsRegularFile(fifo)
+    const w = startWatcher(parkedCtx())
+    let finished = false
+    const run = ticks(w, 3).then(() => {
+      finished = true
+    })
+    try {
+      await awaitReady(run, "ticks to return despite a FIFO swapped in after the lstat")
+    } finally {
+      if (!finished) {
+        // A blocked open(2) for reading completes once a writer opens the FIFO: release it so the runner can exit.
+        await (await fsPromises.open(fifo, "w")).close()
+        await run
+      }
+    }
+    assert.equal(causeOf(w, "swapped_fifo.req.json"), "not a regular file")
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "logged once")
+  })
+
+  test("a symlink that lstat claims is a regular file is never followed, so its valid target is not delivered (pins O_NOFOLLOW)", async () => {
+    writeRegistry()
+    mkdirSync(messagesDir(), { recursive: true })
+    // The target is not named *.req.json, so only the link is a request candidate.
+    const target = join(messagesDir(), "target.json")
+    writeFileSync(target, JSON.stringify({ toSessionId: OWNED_SESSION, question: QUESTION_TEXT }))
+    symlinkSync(target, reqPath("swapped_link"))
+    lstatClaimsRegularFile(reqPath("swapped_link"))
+    const answerer = answeringCtx()
+    const w = startWatcher(answerer.ctx)
+    await awaitReady(ticks(w, 3), "ticks to return")
+    // open(2) with O_NOFOLLOW fails with ELOOP (Linux, macOS) or, where the fstat check catches it first,
+    // the entry is reported as not a regular file: assert only the platform-neutral part.
+    assert.deepEqual(answerer.prompts, [], "the symlink target must not be delivered")
+    assert.equal(existsSync(resPath("swapped_link")), false)
+    const records = w.logsNamed("inbox:request-invalid")
+    assert.equal(records.length, 1, "logged once as invalid")
+    assert.equal(records[0]?.fields.file, "swapped_link.req.json")
+    assert.ok(
+      ["unreadable", "not a regular file"].includes(String(records[0]?.fields.causeClass)),
+      `unexpected cause class ${String(records[0]?.fields.causeClass)}`,
+    )
   })
 })
 

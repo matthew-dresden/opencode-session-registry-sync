@@ -98,8 +98,9 @@
  * condition, no response file; the messages dir is shared by every session
  * on the host, so the writer of the file owns the fix. Such a file is
  * skipped unread while its signature is unchanged. An unreadable file
- * (an error opening it other than ENOENT) is retried every tick and logged
- * once per errno. The log is bounded: at most
+ * (an error opening it other than ENOENT) is retried every tick and logged as
+ * `inbox:request-invalid` (cause `unreadable`) once per file per errno code;
+ * it counts toward the same per-streak cap and keeps the streak open. The log is bounded: at most
  * SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX `inbox:request-invalid` lines
  * per watcher per invalid streak (a streak lasts while at least one invalid
  * file is tracked); the first overflow logs one
@@ -1615,7 +1616,12 @@ export function startInbox(
     invalidSuppressed += 1
   }
 
-  /** A present request file that cannot be read: ENOENT means it vanished, anything else is logged once per streak. */
+  /**
+   * A present request file that cannot be read: ENOENT means it vanished and
+   * the entry is dropped; anything else is logged as `inbox:request-invalid`
+   * (cause `unreadable`) once per file per errno code, counts toward the
+   * per-streak log cap, and keeps the invalid streak open.
+   */
   const unreadableRequest = (file: string, err: unknown): undefined => {
     if ((err as { code?: unknown } | null)?.code === "ENOENT") {
       forgetInvalidRequest(file)
@@ -1630,18 +1636,18 @@ export function startInbox(
   const signatureOf = (st: Stats): string => `sig:${st.size}:${st.mtimeMs}`
 
   /**
-   * Read at most `maxRequestBytes + 1` bytes through an opened handle: the
-   * handle is re-checked with fstat (the file may have been swapped after the
-   * lstat) and opened O_NONBLOCK|O_NOFOLLOW so a FIFO or symlink raced into
-   * place cannot block or redirect the open.
+   * Read at most `maxRequestBytes + 1` bytes through an opened handle. The
+   * entry may have been swapped after the lstat, so the open is
+   * O_NONBLOCK|O_NOFOLLOW (a FIFO cannot block it, a symlink is not followed)
+   * and the handle is re-checked with fstat. There is no separate fstat size
+   * check: the read buffer holds at most `maxRequestBytes + 1` bytes, so any
+   * larger file is detected by the read itself.
    */
-  const readBounded = async (path: string): Promise<{ raw: string; signature: string } | InvalidRequestCause> => {
-    const handle = await fs.open(path, O_RDONLY | (O_NONBLOCK ?? 0) | (O_NOFOLLOW ?? 0))
+  const readBounded = async (path: string): Promise<{ raw: string } | { causeClass: InvalidRequestCause }> => {
+    const handle = await fs.open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
     try {
       const st = await handle.stat()
-      const signature = signatureOf(st)
-      if (!st.isFile()) return "not a regular file"
-      if (st.size > maxRequestBytes) return "too large"
+      if (!st.isFile()) return { causeClass: "not a regular file" }
       const buffer = Buffer.alloc(Math.min(st.size, maxRequestBytes) + 1)
       let total = 0
       while (total < buffer.length) {
@@ -1649,8 +1655,8 @@ export function startInbox(
         if (bytesRead === 0) break
         total += bytesRead
       }
-      if (total > maxRequestBytes) return "too large"
-      return { raw: buffer.toString("utf8", 0, total), signature }
+      if (total > maxRequestBytes) return { causeClass: "too large" }
+      return { raw: buffer.toString("utf8", 0, total) }
     } finally {
       await handle.close()
     }
@@ -1679,8 +1685,8 @@ export function startInbox(
         return undefined
       }
       const read = await readBounded(path)
-      if (typeof read === "string") {
-        noteInvalidRequest(file, signature, { causeClass: read })
+      if ("causeClass" in read) {
+        noteInvalidRequest(file, signature, read)
         return undefined
       }
       raw = read.raw
