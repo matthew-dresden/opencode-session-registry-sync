@@ -14,14 +14,16 @@
  * - every logged invalid-request line (including unreadable files) counts
  *   toward a per-streak cap (a cap, one suppressed line, one streak-end
  *   summary). Entries whose id is being asked, abandoned, waiting for a write
- *   retry or already answered are not judged at all. Entries the lstat
- *   identifies as non-regular (FIFO, symlink, directory) or oversize are never
- *   opened; any other entry is opened (O_NONBLOCK, O_NOFOLLOW), re-checked
- *   with fstat, and read for at most min(fstat size, cap) + 1 bytes, so a file
- *   whose lstat or fstat size (or read content) exceeds the cap is 'too large'
- *   and a non-regular entry swapped in after the lstat is rejected by the
- *   fstat check (or logged 'unreadable' when the open fails, e.g. ELOOP).
- *   Overlapping ticks are skipped.
+ *   retry or already answered (`<id>.res.json` listed) are neither lstat'ed,
+ *   opened nor judged, even when their request file is invalid (one test per
+ *   state). Entries the lstat identifies as non-regular (FIFO, symlink,
+ *   directory) or oversize are never opened; any other entry is opened
+ *   (O_NONBLOCK, O_NOFOLLOW), re-checked with fstat, and read for at most
+ *   min(fstat size, cap) + 1 bytes, so content read beyond the cap is 'too
+ *   large' while growth after the fstat of a file below the cap is judged as
+ *   read; a non-regular entry swapped in after the lstat is rejected by the
+ *   fstat check, and a symlink swapped in fails the open with ELOOP and is
+ *   logged 'unreadable'. Overlapping ticks are skipped.
  * - answer write failure -> `inbox:response-write-fail` once per failed answer
  *   (request id); the DEGRADED stderr line and the
  *   `inbox-response-write-failed` condition are once per transition. The answer
@@ -418,12 +420,13 @@ describe("invalid request files are logged once per signature, not re-read while
     assert.equal(w.logsNamed("inbox:request-invalid")[1]?.fields.causeClass, "invalid JSON")
   })
 
-  test("a file that vanishes between listing and read is not invalid: no log, and its entry is dropped", async () => {
+  test("a file that vanishes between listing and read is not itself logged as invalid: its entry is dropped, which ends the streak with one streak-end line", async () => {
     mkdirSync(messagesDir(), { recursive: true })
     writeFileSync(reqPath("bad"), "{ torn")
     const w = startWatcher(parkedCtx())
     await ticks(w, 2)
     assert.equal(w.logsNamed("inbox:request-invalid").length, 1)
+    assert.equal(w.logsNamed("inbox:request-invalid-streak-end").length, 0, "the streak is open while the file is tracked")
 
     const original = fsPromises.lstat.bind(fsPromises)
     let vanished = false
@@ -436,12 +439,16 @@ describe("invalid request files are logged once per signature, not re-read while
     })
     await w.tick()
     assert.equal(vanished, true, "the spy fired")
-    assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "ENOENT logs nothing")
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "ENOENT adds no request-invalid line")
     assert.equal(
       w.logs.filter((l) => l.fields.causeClass === "unreadable").length,
       0,
       "ENOENT is not an unreadable file",
     )
+    const ends = w.logsNamed("inbox:request-invalid-streak-end")
+    assert.equal(ends.length, 1, "dropping the last tracked invalid file ends the streak")
+    assert.equal(ends[0]?.fields.logged, 1, "the streak-end line reports the one line logged in the streak")
+    assert.equal(ends[0]?.fields.suppressed, 0)
 
     await w.tick()
     assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "its entry was dropped: the file is judged afresh")
@@ -627,6 +634,42 @@ describe("only small regular files are accepted as requests", () => {
       assert.ok(bytesRead > 0 && bytesRead <= cap + 1, `read ${bytesRead} bytes, limit ${cap + 1}`)
     })
   }
+
+  test("growth after the fstat of a file below the cap is not 'too large': at most fstat size + 1 bytes are read and judged as read (a truncated prefix is 'invalid JSON')", async () => {
+    const cap = 64
+    const claimedSize = 8
+    mkdirSync(messagesDir(), { recursive: true })
+    const target = reqPath("grew")
+    writeFileSync(target, JSON.stringify({ toSessionId: OWNED_SESSION, question: "x".repeat(cap * 4) }))
+    assert.ok(statSync(target).size > cap, "the real file is over the cap")
+    const claimSize = <T extends object>(stats: T): T => Object.create(stats, { size: { value: claimedSize } }) as T
+    const originalLstat = fsPromises.lstat.bind(fsPromises)
+    mock.method(fsPromises, "lstat", async (path: string, ...rest: unknown[]) => {
+      const st = await originalLstat(path, ...(rest as []))
+      return String(path) === target ? claimSize(st) : st
+    })
+    let bytesRead = 0
+    const originalOpen = fsPromises.open.bind(fsPromises)
+    mock.method(fsPromises, "open", async (path: string, ...rest: unknown[]) => {
+      const handle = await originalOpen(path, ...(rest as []))
+      if (String(path) !== target) return handle
+      const realStat = handle.stat.bind(handle)
+      const realRead = handle.read.bind(handle) as (...args: unknown[]) => Promise<{ bytesRead: number }>
+      Object.assign(handle, {
+        stat: async () => claimSize(await realStat()),
+        read: async (...args: unknown[]) => {
+          const result = await realRead(...args)
+          bytesRead += result.bytesRead
+          return result
+        },
+      })
+      return handle
+    })
+    const w = startWatcher(parkedCtx(), { maxRequestBytes: cap })
+    await ticks(w, 2)
+    assert.equal(causeOf(w, "grew.req.json"), "invalid JSON", "the bytes read are judged as read, not rejected as too large")
+    assert.equal(bytesRead, claimedSize + 1, "exactly fstat size + 1 bytes are read")
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -678,17 +721,14 @@ describe("an entry swapped after the lstat is still never blocked on, followed, 
     const answerer = answeringCtx()
     const w = startWatcher(answerer.ctx)
     await awaitReady(ticks(w, 3), "ticks to return")
-    // open(2) with O_NOFOLLOW on a symlink fails with ELOOP, which is reported as 'unreadable';
-    // 'not a regular file' is accepted too so the assertion stays platform-neutral.
+    // open(2) with O_NOFOLLOW on a symlink fails with ELOOP, which is reported as 'unreadable'.
     assert.deepEqual(answerer.prompts, [], "the symlink target must not be delivered")
     assert.equal(existsSync(resPath("swapped_link")), false)
     const records = w.logsNamed("inbox:request-invalid")
     assert.equal(records.length, 1, "logged once as invalid")
     assert.equal(records[0]?.fields.file, "swapped_link.req.json")
-    assert.ok(
-      ["unreadable", "not a regular file"].includes(String(records[0]?.fields.causeClass)),
-      `unexpected cause class ${String(records[0]?.fields.causeClass)}`,
-    )
+    assert.equal(records[0]?.fields.causeClass, "unreadable")
+    assert.equal(records[0]?.fields.code, "ELOOP")
   })
 })
 
@@ -1473,5 +1513,132 @@ describe("only exact request names are requests", () => {
     )
     assert.equal(readResponse(id).requestId, id)
     assert.equal(readResponse(id).reply, REPLY_TEXT)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Entries the poll skips before touching the file. Each state below is held
+// while the request file is rewritten to something invalid: were the skip
+// moved after the read, the file would be lstat'ed and judged.
+// ---------------------------------------------------------------------------
+
+/** Count every lstat and open of a request file (the only calls that touch it); returns touches per request id. */
+function spyRequestTouches(): (id: string) => number {
+  const touched: string[] = []
+  const originalLstat = fsPromises.lstat.bind(fsPromises)
+  mock.method(fsPromises, "lstat", async (path: string, ...rest: unknown[]) => {
+    touched.push(String(path))
+    return originalLstat(path, ...(rest as []))
+  })
+  const originalOpen = fsPromises.open.bind(fsPromises)
+  mock.method(fsPromises, "open", async (path: string, ...rest: unknown[]) => {
+    touched.push(String(path))
+    return originalOpen(path, ...(rest as []))
+  })
+  return (id) => touched.filter((p) => p === reqPath(id)).length
+}
+
+/** Assert that ticks left the skipped request file untouched and judged nothing. */
+function assertSkippedUntouched(w: Watcher, touchesOf: (id: string) => number, id: string): void {
+  assert.equal(touchesOf(id), 0, "a skipped entry is neither lstat'ed nor opened")
+  assert.equal(w.logsNamed("inbox:request-invalid").length, 0, "a skipped entry is not judged")
+  assert.equal(w.logsNamed("inbox:request-invalid-suppressed").length, 0)
+  assert.equal(w.logsNamed("inbox:request-invalid-streak-end").length, 0)
+}
+
+describe("entries whose id is in flight, pending, abandoned or answered are skipped untouched", () => {
+  test("an id being asked is skipped untouched while its reply is awaited", async () => {
+    writeRegistry()
+    writeRequest("req_ask", OWNED_SESSION)
+    const gate = deferred()
+    const answerer = answeringCtx()
+    const innerContext = answerer.ctx.session.context.bind(answerer.ctx.session)
+    const ctx: SyncPluginContext = {
+      ...answerer.ctx,
+      session: {
+        prompt: answerer.ctx.session.prompt,
+        context: async (input) => {
+          await gate.promise
+          return innerContext(input)
+        },
+      },
+    }
+    const w = startWatcher(ctx)
+    await w.tick()
+    await w.waitFor("inbox:processing")
+    writeFileSync(reqPath("req_ask"), "{ torn")
+    const touchesOf = spyRequestTouches()
+    await ticks(w, MANY_TICKS)
+    assertSkippedUntouched(w, touchesOf, "req_ask")
+    assert.equal(answerer.prompts.length, 1, "asked once")
+    gate.resolve()
+    await w.waitFor("inbox:response-written")
+    assert.equal(readResponse("req_ask").reply, REPLY_TEXT)
+  })
+
+  test("an id waiting for a response-write retry is skipped untouched and is still retried", async () => {
+    writeRegistry()
+    writeRequest("req_pend", OWNED_SESSION)
+    const renames = blockResponseRenames("req_pend")
+    const answerer = answeringCtx()
+    const w = startWatcher(answerer.ctx)
+    await w.tick()
+    await w.waitFor("inbox:response-write-fail")
+    writeFileSync(reqPath("req_pend"), "{ torn")
+    const touchesOf = spyRequestTouches()
+    await ticks(w, MANY_TICKS)
+    assertSkippedUntouched(w, touchesOf, "req_pend")
+    assert.equal(answerer.prompts.length, 1, "not asked again")
+    renames.blocked.clear()
+    await w.tick()
+    assert.equal(readResponse("req_pend").reply, REPLY_TEXT, "the pending answer is still written")
+  })
+
+  test("an id abandoned after a dropped answer is skipped untouched while its request file remains", async () => {
+    writeRegistry()
+    writeRequest("req_gone", OWNED_SESSION)
+    blockResponseRenames("req_gone")
+    const clock = fakeClock()
+    const answerer = answeringCtx()
+    const w = startWatcher(answerer.ctx, { now: clock.now, requestTimeoutMs: REQUEST_TIMEOUT_MS })
+    await w.tick()
+    await w.waitFor("inbox:response-write-fail")
+    clock.advance(REQUEST_TIMEOUT_MS)
+    await w.tick()
+    assert.equal(w.logsNamed("inbox:response-dropped").length, 1, "the answer was dropped")
+    writeFileSync(reqPath("req_gone"), "{ torn")
+    const touchesOf = spyRequestTouches()
+    await ticks(w, MANY_TICKS)
+    assertSkippedUntouched(w, touchesOf, "req_gone")
+    assert.equal(answerer.prompts.length, 1, "not asked again")
+  })
+
+  test("an id with a response file listed is skipped untouched, even when its request file is invalid", async () => {
+    mkdirSync(messagesDir(), { recursive: true })
+    writeFileSync(reqPath("done"), "{ torn")
+    writeFileSync(resPath("done"), JSON.stringify({ requestId: "done", reply: REPLY_TEXT, createdAt: 1 }))
+    const touchesOf = spyRequestTouches()
+    const w = startWatcher(parkedCtx())
+    await ticks(w, MANY_TICKS)
+    assertSkippedUntouched(w, touchesOf, "done")
+  })
+
+  test("an invalid file that gains a response is never judged again but stays tracked, keeping the streak open until the request file leaves", async () => {
+    mkdirSync(messagesDir(), { recursive: true })
+    writeFileSync(reqPath("late"), "{ torn")
+    const w = startWatcher(parkedCtx())
+    await ticks(w, 2)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "judged once before the response appears")
+    writeFileSync(resPath("late"), JSON.stringify({ requestId: "late", reply: REPLY_TEXT, createdAt: 1 }))
+    const touchesOf = spyRequestTouches()
+    await ticks(w, MANY_TICKS)
+    assert.equal(touchesOf("late"), 0, "no longer lstat'ed or opened")
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1)
+    assert.equal(w.logsNamed("inbox:request-invalid-streak-end").length, 0, "the tracked file keeps the streak open")
+    rmSync(reqPath("late"))
+    await w.tick()
+    const ends = w.logsNamed("inbox:request-invalid-streak-end")
+    assert.equal(ends.length, 1, "the streak ends when the request file leaves the directory")
+    assert.equal(ends[0]?.fields.logged, 1)
   })
 })
