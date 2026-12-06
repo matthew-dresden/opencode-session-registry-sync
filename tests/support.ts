@@ -43,8 +43,9 @@ export function installStateDirHooks(prefix: string, onDir: (dir: string) => voi
     onDir(dir)
   })
   afterEach(() => {
-    clearInterval(keepAlive)
+    // Restore mocks first: a test may have mocked clearInterval, which must not swallow the keep-alive clear.
     mock.restoreAll()
+    clearInterval(keepAlive)
     for (const key of Object.keys(process.env)) {
       if (!(key in savedEnv)) delete process.env[key]
     }

@@ -100,11 +100,11 @@
  * skipped unread while its signature is unchanged. An unreadable file
  * (an error opening it other than ENOENT) is retried every tick and logged as
  * `inbox:request-invalid` (cause `unreadable`) once per file per errno code;
- * it counts toward the same per-streak cap and keeps the streak open. The log is bounded: at most
- * SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX `inbox:request-invalid` lines
- * per watcher per invalid streak (a streak lasts while at least one invalid
- * file is tracked); the first overflow logs one
- * `inbox:request-invalid-suppressed` line, and when the streak ends one
+ * it counts toward the same per-streak cap and keeps the streak open. The
+ * log is bounded: at most SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX
+ * `inbox:request-invalid` lines per watcher per invalid streak (a streak
+ * lasts while at least one invalid file is tracked); the first overflow logs
+ * one `inbox:request-invalid-suppressed` line, and when the streak ends one
  * `inbox:request-invalid-streak-end` line reports {logged, suppressed}. Log
  * rotation is deliberately not the plugin's job (12-factor); the cap bounds
  * growth. Inbox polls do not overlap: a tick that fires while the previous
