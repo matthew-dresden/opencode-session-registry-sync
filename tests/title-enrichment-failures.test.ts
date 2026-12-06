@@ -45,9 +45,11 @@
  *   describe:exhausted, describe:lookup-failed and sync:fail lines (an
  *   allowlisted token or the placeholder; exhausted lines only ever carry
  *   allowlisted ids). The `title` field of `autotitle:ok` is escaped and
- *   capped. Other log lines (event:*, inbox) are outside this guarantee and
- *   are not tested here. Session ids outside the allowlist get no counters or
- *   sets.
+ *   capped. Other log lines are outside this guarantee: the `event:<action>`
+ *   lines carry the session id as received (pinned below), and the inbox lines
+ *   handle request ids and file names under their own rules (see
+ *   inbox-failures.test.ts). Session ids outside the allowlist get no counters
+ *   or sets.
  *
  * Isolation: every test uses a fresh temp state dir
  * (SESSION_REGISTRY_SYNC_STATE_DIR, restored afterwards); stderr is captured
@@ -74,6 +76,7 @@ import plugin, {
   handleSessionEvent,
   readIntegerEnv,
   readRegistry,
+  runEventLoop,
   type RegistryEntry,
   type SyncDeps,
   type SyncPluginContext,
@@ -1144,6 +1147,26 @@ describe("host-controlled values are bounded", () => {
     assert.equal(failures.length, 3)
     for (const f of failures) assert.equal(f.fields.sessionId, SESSION_ID_PLACEHOLDER)
     assert.equal(Object.keys((await readRegistry()).sessions).join(","), "ses_other")
+  })
+
+  test("the event:<action> line is outside the sessionId guarantee: it carries the id as the host sent it", async () => {
+    const h = makeHarness()
+    const controller = new AbortController()
+    const events = {
+      subscribe: async function* () {
+        yield untitledCreated(HOSTILE_ID)
+        controller.abort()
+      },
+    } as unknown as SyncPluginContext["event"]
+
+    await awaitReady(
+      runEventLoop(events, h.deps, controller.signal, { maxRetries: 0, retryMs: 0, healthyMs: 1 }),
+      "event loop to finish",
+    )
+
+    const lines = logsOf(h.logs, "event:created")
+    assert.equal(lines.length, 1)
+    assert.equal(lines[0]?.fields.sessionId, HOSTILE_ID)
   })
 
   test("autotitle:ok caps and escapes a hostile host title", async () => {

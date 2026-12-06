@@ -132,7 +132,7 @@ directly to process stderr and logging continues.
 
 The detail of the two per-session conditions is generic and names no session
 id; the ids are in the `autotitle:exhausted`, `describe:exhausted` and
-`sync:fail` log lines. The session id sanitizing is scoped to exactly these
+`sync:fail` log lines. The session id sanitizing is scoped to these
 places: the typed errors (`SessionDescribeError`, `AutoTitleError`: message and
 fields) and the `sessionId` field of the `autotitle:ok`, `autotitle:fail`,
 `autotitle:exhausted`, `describe:exhausted`, `describe:lookup-failed` and
@@ -141,8 +141,9 @@ at most 64 characters) or the fixed placeholder `invalid-session-id`;
 `autotitle:exhausted` and `describe:exhausted` are logged only for allowlisted
 ids (an id outside the allowlist is never tracked), so they never carry the
 placeholder. The `title` field of `autotitle:ok` is escaped and capped at 200
-characters. Other log lines (the `event:<action>` lines and the inbox lines)
-carry host values as received and are outside this guarantee.
+characters. Other log lines are outside this guarantee: the `event:<action>`
+lines carry the session id as received, and the inbox lines handle request ids
+and file names under their own rules.
 
 A lookup failure that does not skip a registration (the session already has a
 registry entry, or its event carries directory and project id) is logged as
@@ -158,9 +159,9 @@ and the two condition sets. The attempt counter is removed when the session is
 deleted, when it is found already named (an event arrives for a session whose
 registry entry already has a name), and whenever an event leaves the session
 with a title and is processed without error (a successful auto-title, a manual
-rename, or a title from the live lookup); only an exhausted session that never
-gets a title keeps its counter, so the budget is not spent again, and any other
-counter lives until the process exits. The lookup-failure count is reset when a
+rename, or a title from the live lookup). A session that has none of these
+events keeps its counter between events, which is what keeps the budget of an
+exhausted session spent. The lookup-failure count is reset when a
 lookup succeeds and removed on the same three events as the attempt counter.
 `autotitle:exhausted` and `describe:exhausted` are therefore logged once per
 streak: again only after the counter was reset or removed and the budget is

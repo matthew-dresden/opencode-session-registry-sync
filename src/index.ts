@@ -31,9 +31,9 @@
  *    the session is found already named (an event arrives for a session whose
  *    registry entry already has a name), and whenever an event leaves the
  *    session with a title and is processed without error (a successful
- *    auto-title, a manual rename, or a title from the live lookup); only an
- *    exhausted session that never gets a title keeps its counter, so the
- *    budget is not re-spent, and any other counter lives until process exit.
+ *    auto-title, a manual rename, or a title from the live lookup). A session
+ *    that has none of these events keeps its counter between events, which is
+ *    what keeps the budget of an exhausted session spent.
  *    `autotitle:exhausted` is therefore logged once per streak: again only
  *    after the counter was removed and the budget is spent anew. Counters,
  *    condition sets and lookup
@@ -120,7 +120,7 @@
  * the live lookup), when it is found named, and when it is deleted (an
  * exhausted session is never auto-titled again until its counter is
  * removed). Their details are generic and carry no session id. The sanitized
- * session id is scoped to exactly these places: the typed errors
+ * session id is scoped to these places: the typed errors
  * (SessionDescribeError and AutoTitleError: message and fields) and the
  * `sessionId` field of the `autotitle:ok`, `autotitle:fail`,
  * `autotitle:exhausted`, `describe:exhausted`, `describe:lookup-failed` and
@@ -129,9 +129,9 @@
  * `autotitle:exhausted` and `describe:exhausted` are logged only for
  * allowlisted ids (an id outside the allowlist is never tracked), so they
  * never carry the placeholder. The `title` field of `autotitle:ok` is
- * escaped and capped at 200 chars. Other log lines (the `event:<action>`
- * lines and the inbox lines) carry host values as received and are outside
- * this guarantee. The `sync:fail` line of a skipped registration is logged
+ * escaped and capped at 200 chars. Other log lines are outside this
+ * guarantee: the `event:<action>` lines carry the session id as received, and
+ * the inbox lines handle request ids and file names under their own rules. The `sync:fail` line of a skipped registration is logged
  * once per session while it stays in the `session-describe-failed` set (it
  * is logged again if the session left the set and later fails anew). Failed
  * lookups are counted per session against the same budget as auto-title
@@ -1199,11 +1199,11 @@ const SESSION_DESCRIBE_FAILED_DETAIL =
  * removed on deletion, when the session is found named, and whenever an event
  * leaves the session with a title and is processed without error (a
  * successful auto-title, a manual rename or a title from the live lookup: the
- * effective title makes the caller forget the session); only an exhausted
- * session that never gets a title keeps its counter, so the budget is not
- * re-spent. A failed claim is
- * counted and logged and yields '' for this event so a later created or
- * updated event retries; the attempt that spends the budget logs
+ * effective title makes the caller forget the session). A session that has
+ * none of these events keeps its counter between events, which is what keeps
+ * the budget of an exhausted session spent. A failed claim is counted and
+ * logged and yields '' for this event so a later created or updated event
+ * retries; the attempt that spends the budget logs
  * `autotitle:exhausted` once and adds the session to the `autotitle-failed`
  * set. A session id outside the allowlist gets no bookkeeping: its claim is
  * attempted once per event, a failure is logged but never counted, and no
