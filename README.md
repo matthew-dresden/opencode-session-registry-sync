@@ -30,7 +30,8 @@ Licensed Apache-2.0 (see `LICENSE` and `NOTICE`).
    `session.created` and on `session.updated`/`session.renamed` events while
    the session has no name (the first attempt usually happens at creation); a
    failed attempt is retried on later such events within a bounded budget (see
-   `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS`).
+   `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS`, which also bounds failed
+   session lookups per session).
 7. Registry file, schema (`{ version: 1, sessions }`), atomic tmp+rename write
    discipline, and stale-entry TTL (24h) are shared with the
    `opencode-cross-session-messaging` plugin; both writers coexist.
@@ -41,7 +42,7 @@ Licensed Apache-2.0 (see `LICENSE` and `NOTICE`).
 |---|---|---|
 | `SESSION_REGISTRY_SYNC_STATE_DIR` | Redirects registry, messages, and log to an alternate state dir (used by the tests) | unset: XDG/home layout above |
 | `SESSION_REGISTRY_SYNC_HEARTBEAT_MS` | Minimum gap (ms) between `updatedAt` heartbeats for live-but-unchanged sessions. Must be a plain base-10 integer >= 1 (no sign, decimal, or exponent). An invalid value fails plugin startup with a `ConfigError` naming the variable and the rejected value; unset or blank uses the default | `3600000` (1 hour) |
-| `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS` | Auto-title attempts per untitled session. An attempt is made on `session.created` and on `session.updated`/`session.renamed` events while the session has no name (the first attempt usually happens at creation); the budget counts failed attempts across both. A failed attempt is logged and retried on a later such event until this budget is spent; then `autotitle:exhausted` is logged once and the session is added to the `autotitle-failed` set. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `3` |
+| `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS` | Per-session budget of failed host calls, bounding BOTH auto-title attempts and session-lookup (`session.get`) failures. Auto-title: an attempt is made on `session.created` and on `session.updated`/`session.renamed` events while the session has no name (the first attempt usually happens at creation); the budget counts failed attempts across both. A failed attempt is logged and retried on a later such event until the budget is spent; then `autotitle:exhausted` is logged once and the session is added to the `autotitle-failed` set. Lookups: once a session's failed lookups reach the budget the host is no longer asked for it and `describe:exhausted` is logged once. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `3` |
 | `SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES` | Consecutive failed event-stream attempts tolerated before the stream is declared dead (so the plugin subscribes at most this value plus one times in a row). Must be a plain base-10 integer >= 0; `0` makes the first failure fatal. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `5` |
 | `SESSION_REGISTRY_SYNC_STREAM_RETRY_MS` | Base backoff (ms) between event-stream resubscribe attempts; failed attempt N waits N times this value. Must be a plain base-10 integer >= 0 (`0` resubscribes immediately). An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `1000` |
 | `SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS` | Health window (ms): the consecutive-failure counter resets only when the stream that just failed had stayed alive at least this long since its subscribe. A stream that delivers events but dies sooner keeps accumulating failures and is eventually declared dead instead of hot-looping. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `60000` |
@@ -121,27 +122,34 @@ directly to process stderr and logging continues.
 | `event-stream-dead` | The event subscription failed (error or clean end) more than `SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES` times in a row without a stream staying alive for `SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS`, or the event loop crashed unexpectedly; created/renamed/deleted sessions are no longer synced | Never; only a restart of the opencode session | Restart the opencode session; check the opencode server |
 | `registry-unreadable` | The registry file is corrupt (invalid JSON, wrong root, unknown schema version, `sessions` not an object) or cannot be read (for example a permission error or the path is a directory). The plugin never overwrites it | The next successful event sync, `find_session` lookup, or inbox registry read (the inbox reads the registry only while a request file is pending) | Inspect or repair the file, or remove it to start from an empty registry |
 | `log-sink-failed` | The diagnostic log (`session-registry-sync.log` in the state dir) cannot be written, so diagnostics are being lost | The next successful log append | Check permissions and free disk space of the state dir |
-| `session-describe-failed` | The host session lookup (`session.get`) failed for a NEW session (no registry entry yet) whose event lacks its directory or project id, so registering it would create a hollow entry. The event is skipped (`sync:fail` with `error: SessionDescribeError`) and no entry is registered, so peers never see a hollow entry. Per-session: the condition tracks the set of such sessions | When the set is empty: a session leaves it when a lookup for it completes (it registers on its next update event once the lookup works), when it is renamed with a title, or when it is deleted. Another session's success does not clear it | Check the opencode server; the `sync:fail` log lines carry the session ids |
-| `autotitle-failed` | One or more sessions could not be auto-titled within `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS` attempts. They stay registered without a name and are unaddressable by `find_session` until renamed or the plugin restarts. Per-session: the condition tracks the set of exhausted sessions | When the set is empty: a session leaves it when it is renamed with a title (a manual rename removes it), when it is auto-titled, when it is found named, or when it is deleted. Another session's successful auto-title does not clear it | Rename the sessions named in the `autotitle:exhausted` log lines, or restart the opencode session |
+| `session-describe-failed` | The host session lookup (`session.get`) failed for a NEW session (no registry entry yet) whose event lacks its directory or project id, so registering it would create a hollow entry. The event is skipped (`sync:fail` with `error: SessionDescribeError`, logged once per session until it is registered, renamed with a title, found named, or deleted) and no entry is registered, so peers never see a hollow entry. Per-session: the condition tracks the set of such sessions. After the session's failed lookups reach `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS` the host is no longer asked for it (`describe:exhausted`); it stays unregistered and keeps its membership until a complete event registers it | When the set is empty: a session leaves it when it is registered (any successful registry write for it: a later event that carries its directory and project id, or one where the lookup works, or one that carries a title), when it is found named, or when it is deleted. Another session's success does not clear it | Check the opencode server; the `sync:fail` and `describe:exhausted` log lines carry the session ids |
+| `autotitle-failed` | One or more sessions could not be auto-titled within `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS` attempts. They stay registered without a name and are unaddressable by `find_session` until they get a title another way. Per-session: the condition tracks the set of exhausted sessions | When the set is empty: a session leaves it when an event leaves it with a title (a manual rename removes it, as does a title from the live lookup), when it is found named, or when it is deleted. An exhausted session is never auto-titled again, and another session's successful auto-title does not clear the condition | Rename the sessions named in the `autotitle:exhausted` log lines, or restart the opencode session |
 
 The detail of the two per-session conditions is generic and names no session
-id; the ids are in the `autotitle:exhausted` and `sync:fail` log lines. A
-session id in a typed error or log field is an allowlisted token
-(`[A-Za-z0-9_.-]`, at most 64 characters) or the fixed placeholder
-`invalid-session-id`.
+id; the ids are in the `autotitle:exhausted`, `describe:exhausted` and
+`sync:fail` log lines. A session id in a typed error or log field is an
+allowlisted token (`[A-Za-z0-9_.-]`, at most 64 characters) or the fixed
+placeholder `invalid-session-id`. Host session titles written to a log field
+are escaped and capped at 200 characters.
 
 A lookup failure that does not skip a registration (the session already has a
 registry entry, or its event carries directory and project id) is logged once
-per session as `describe:lookup-failed` (no condition) and the event proceeds
-with the fields it has, so a title-bearing update to an existing entry is
-never lost.
+per session as `describe:lookup-failed` (no condition), until the session's
+lookup succeeds or it is renamed with a title, found named, or deleted, and
+the event proceeds with the fields it has, so a title-bearing update to an
+existing entry is never lost.
 
-Auto-title bookkeeping is per session and in process memory: a counter is
-removed on a successful auto-title, when the session is deleted, and when the
-session is found already named; an exhausted session's counter is kept so the
-budget is not spent again, and any other counter lives until the process
-exits. The counters and the per-session condition sets hold at most one small
-entry per session this plugin instance has seen.
+Per-session bookkeeping is in process memory: the auto-title attempt counter,
+the lookup-failure count and the two condition sets. A counter is removed on a
+successful auto-title, when the session is deleted, when the session is found
+already named, and whenever an event leaves the session with a title (a manual
+rename or a title from the live lookup); only an exhausted session that never
+gets a title keeps its counter, so the budget is not spent again, and any
+other counter lives until the process exits. Bookkeeping is kept only for
+session ids that match the allowlist: for any other id
+no counters or sets are kept, so its auto-title claim is attempted once per
+event (a failure is logged, never counted, and raises no condition) and a
+skipped registration is logged every time without a condition.
 
 Details name the component, the failing path, the cause class or errno code
 and a remediation sentence. They never include file content or raw parser
@@ -207,7 +215,7 @@ Security gates:
 | `src/index.ts` | The plugin (single-source: all plugin logic lives in this one file) |
 | `tests/registry-sync.test.ts` | Registration and rename-trail behavior tests |
 | `tests/loud-failure.test.ts` | Loud-failure tests: corrupt/unreadable registry, event-stream death and recovery, log-sink failure, stream knobs |
-| `tests/title-enrichment-failures.test.ts` | Auto-title retry budget, `autotitle-failed` and `session-describe-failed` conditions, the auto-title knob |
+| `tests/title-enrichment-failures.test.ts` | Auto-title retry budget, session-lookup budget, `autotitle-failed` and `session-describe-failed` conditions (per-session sets), the budget knob |
 | `tests/name-lookup.test.ts` | `lookupByName` behavior tests (exact, case-insensitive, ambiguous, missing) |
 | `tests/check-tarball.test.ts` | Tarball policy tests (allowlist, missing required file, secret content) |
 | `tests/check-tarball-cli.test.ts` | End-to-end tarball gate tests (real `npm pack` via the CLI, plain and symlinked path) |

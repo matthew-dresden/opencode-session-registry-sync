@@ -1,15 +1,32 @@
 /**
  * Auto-title and session-enrichment failure tests.
  *
- * - A describeSession failure during registration must not register a hollow
- *   entry: the event fails with a typed SessionDescribeError (`sync:fail`),
- *   the `session-describe-failed` condition goes through the loud channels,
- *   and a later event with a working lookup registers the session and clears
- *   it.
- * - Auto-title is a bounded per-session retry budget
- *   (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS): failed claims are retried
- *   on later update events; exhaustion is logged once and reported as the
- *   `autotitle-failed` condition; a successful claim clears it.
+ * - A failed host lookup (describe) fails the event with SessionDescribeError
+ *   (`sync:fail`, `session-describe-failed` through the loud channels) only
+ *   when registering would create a hollow entry: a NEW session (no registry
+ *   entry) whose event lacks directory or projectId. In every other case
+ *   (an existing entry, or an event that carries directory and projectId) the
+ *   failure is logged once as `describe:lookup-failed`, no condition is
+ *   raised, and the event proceeds with its own fields, so a title-bearing
+ *   update is never lost. The skipped registration is logged once per session
+ *   until it recovers; failed lookups are counted per session and the host is
+ *   no longer asked once the count reaches the budget
+ *   (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS; `describe:exhausted`).
+ * - A session leaves the `session-describe-failed` set when its lookup
+ *   completes, when it is registered (any successful registry write for it),
+ *   when an event leaves it with a title (rename, or a title from the live
+ *   lookup), when it is found named, and when it is deleted; the condition
+ *   clears only when the set is empty.
+ * - Auto-title is a bounded per-session budget
+ *   (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS): attempts are made on
+ *   session.created AND session.updated/renamed events while the session has
+ *   no name, failed claims are counted across both and retried until the
+ *   budget is spent, and the spending attempt logs `autotitle:exhausted` once
+ *   and adds the session to the `autotitle-failed` set. Once the budget is
+ *   spent no claim is made again; the condition clears when the last
+ *   exhausted session is renamed with a title, found named, or deleted.
+ * - Session ids outside the allowlist get no counters or sets; host titles
+ *   written to a log field are escaped and capped.
  *
  * Isolation: every test uses a fresh temp state dir
  * (SESSION_REGISTRY_SYNC_STATE_DIR, restored afterwards); stderr is captured
@@ -46,12 +63,16 @@ const MARKER = "SRS_HOST_ERROR_MARKER_c41e"
 const LOG_FILENAME = "session-registry-sync.log"
 const MAX_ATTEMPTS_VAR = "SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS"
 const DEFAULT_MAX_ATTEMPTS = 3
+/** Lookup-failure budget used by the pure-core harness (the production knob defaults to the same value). */
+const DESCRIBE_BUDGET = 3
 const READY_TIMEOUT_VAR = "SESSION_REGISTRY_SYNC_TEST_READY_TIMEOUT_MS"
 const READY_TIMEOUT_DEFAULT_MS = 10_000
 const DESCRIBE_CONDITION = "session-describe-failed"
 const AUTOTITLE_CONDITION = "autotitle-failed"
 /** Chars of the session id kept in a derived auto-title (an existing, bounded format). */
 const AUTO_TITLE_ID_CHARS = 8
+/** Mirrors the production cap on a host title written to a log field. */
+const LOG_TITLE_MAX_CHARS = 200
 const SESSION_ID_PLACEHOLDER = "invalid-session-id"
 /** A session id a hostile host could return: quote, newline and far beyond any sane length. */
 const HOSTILE_ID = `x"\ny${"z".repeat(500)}`
@@ -201,7 +222,7 @@ async function awaitReady(ready: Promise<void>, what: string): Promise<void> {
 // Row 10: enrichment failures must not register hollow entries
 // ---------------------------------------------------------------------------
 
-describe("session enrichment failure (describeSession throws)", () => {
+describe("session enrichment failure (the host lookup throws)", () => {
   const EVENTS: ReadonlyArray<{ name: string; event: (id: string) => Record<string, unknown> }> = [
     { name: "updated (rename shape)", event: bareRenamed },
     {
@@ -216,10 +237,10 @@ describe("session enrichment failure (describeSession throws)", () => {
       const h = makeHarness()
       const seed = seedRegistry({ ses_other: { name: "other", summary: "other" } })
       let describes = 0
-      h.deps.describeSession = async () => {
+      h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
         describes += 1
         throw new Error(`host lookup exploded ${MARKER}`)
-      }
+      } }
 
       for (let round = 0; round < 3; round += 1) {
         const outcome = await handleSessionEvent(kind.event("ses_hollow"), h.deps)
@@ -230,7 +251,7 @@ describe("session enrichment failure (describeSession throws)", () => {
       assert.equal(readRegistryText(), seed, "registry bytes must be unchanged: no hollow entry")
       assert.deepEqual(Object.keys((await readRegistry()).sessions), ["ses_other"])
       const failures = logsOf(h.logs, "sync:fail")
-      assert.equal(failures.length, 3)
+      assert.equal(failures.length, 1, "the skipped registration is logged once per session until it recovers")
       assert.equal(failures[0]?.fields.error, "SessionDescribeError")
       assert.equal(failures[0]?.fields.component, "session-registry-sync")
       assert.equal(failures[0]?.fields.sessionId, "ses_hollow")
@@ -249,10 +270,10 @@ describe("session enrichment failure (describeSession throws)", () => {
   test("a later update event with a working lookup registers the real fields and clears the condition", async () => {
     const h = makeHarness()
     let healthy = false
-    h.deps.describeSession = async () => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
       if (!healthy) throw new Error(`host lookup exploded ${MARKER}`)
       return { title: "live-title", directory: "/real/dir", projectId: "proj_real" }
-    }
+    } }
 
     assert.equal(await handleSessionEvent(bareRenamed("ses_heal"), h.deps), null)
     assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
@@ -272,10 +293,10 @@ describe("session enrichment failure (describeSession throws)", () => {
   test("another session's successful lookup does not clear the condition; it clears when the last failed session recovers", async () => {
     const h = makeHarness()
     const working = new Set<string>()
-    h.deps.describeSession = async (id) => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async (id) => {
       if (!working.has(id)) throw new Error(`host lookup exploded ${MARKER}`)
       return { title: `t-${id}`, directory: "/real/dir", projectId: "proj_real" }
-    }
+    } }
     await handleSessionEvent(bareRenamed("ses_a"), h.deps)
     await handleSessionEvent(bareRenamed("ses_b"), h.deps)
     assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
@@ -296,9 +317,9 @@ describe("session enrichment failure (describeSession throws)", () => {
 
   test("deleting the last failed session clears the condition; deleting one of two keeps it", async () => {
     const h = makeHarness()
-    h.deps.describeSession = async () => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
       throw new Error(`host lookup exploded ${MARKER}`)
-    }
+    } }
     await handleSessionEvent(bareRenamed("ses_a"), h.deps)
     await handleSessionEvent(bareRenamed("ses_b"), h.deps)
 
@@ -311,9 +332,9 @@ describe("session enrichment failure (describeSession throws)", () => {
 
   test("the condition shows in the find_session banner without the host text or a session id", async () => {
     const h = makeHarness()
-    h.deps.describeSession = async () => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
       throw new Error(`host lookup exploded ${MARKER}`)
-    }
+    } }
     await handleSessionEvent(bareRenamed("ses_banner"), h.deps)
 
     const tool = createFindSessionTool(h.deps)
@@ -324,17 +345,37 @@ describe("session enrichment failure (describeSession throws)", () => {
     assert.equal(result.content.includes("ses_banner"), false)
   })
 
-  test("an event that carries every field never calls describeSession", async () => {
+  test("an event that carries every field never calls the lookup", async () => {
     const h = makeHarness()
     let describes = 0
-    h.deps.describeSession = async () => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
       describes += 1
       return {}
-    }
+    } }
 
     const outcome = await handleSessionEvent(
       {
         type: "session.created",
+        data: { sessionID: "ses_full", title: "full", projectID: "p", location: { directory: "/d" } },
+      },
+      h.deps,
+    )
+
+    assert.equal(outcome?.action, "created")
+    assert.equal(describes, 0)
+  })
+
+  test("a complete update event for a session without a named entry never calls the lookup either", async () => {
+    const h = makeHarness()
+    let describes = 0
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
+      describes += 1
+      return {}
+    } }
+
+    const outcome = await handleSessionEvent(
+      {
+        type: "session.updated",
         data: { sessionID: "ses_full", title: "full", projectID: "p", location: { directory: "/d" } },
       },
       h.deps,
@@ -349,9 +390,9 @@ describe("lookup failure that does not lose data (principle: never create a holl
   test("a title-bearing rename of an EXISTING entry is applied while the lookup fails; the failure is logged, no condition", async () => {
     const h = makeHarness()
     seedRegistry({ ses_exist: { directory: "/kept/dir", projectId: "kept_proj" } })
-    h.deps.describeSession = async () => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
       throw new Error(`host lookup exploded ${MARKER}`)
-    }
+    } }
 
     const outcome = await handleSessionEvent(renamedEvent("ses_exist", "new-name"), h.deps)
 
@@ -374,10 +415,10 @@ describe("lookup failure that does not lose data (principle: never create a holl
     const h = makeHarness()
     const seed = seedRegistry({ ses_exist: { directory: "/kept/dir", projectId: "kept_proj", summary: "kept" } })
     let describes = 0
-    h.deps.describeSession = async () => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
       describes += 1
       throw new Error(`host lookup exploded ${MARKER}`)
-    }
+    } }
 
     for (let round = 0; round < 3; round += 1) {
       const outcome = await handleSessionEvent(bareRenamed("ses_exist"), h.deps)
@@ -392,9 +433,9 @@ describe("lookup failure that does not lose data (principle: never create a holl
 
   test("a NEW session whose event carries directory and projectId registers (unnamed) while the lookup fails; logged once, no condition", async () => {
     const h = makeHarness()
-    h.deps.describeSession = async () => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
       throw new Error(`host lookup exploded ${MARKER}`)
-    }
+    } }
 
     const first = await handleSessionEvent(untitledCreated("ses_partial"), h.deps)
     await handleSessionEvent(untitledUpdate("ses_partial"), h.deps)
@@ -463,10 +504,10 @@ describe("typed errors sanitize host-controlled values", () => {
 
   test("a hostile session id is capped to the placeholder in every log field and loud line", async () => {
     const h = makeHarness()
-    h.deps.describeSession = async (id) => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async (id) => {
       if (id === HOSTILE_ID) throw new Error(`host lookup exploded ${MARKER}`)
       return {}
-    }
+    } }
     useClaim(h, 1, async () => {
       throw new Error(`claim exploded ${MARKER}`)
     })
@@ -480,7 +521,9 @@ describe("typed errors sanitize host-controlled values", () => {
         assert.equal(record.fields.sessionId, SESSION_ID_PLACEHOLDER, `${record.event} must not carry the raw id`)
       }
     }
-    assert.ok(logsOf(h.logs, "autotitle:exhausted").length >= 1)
+    assert.ok(logsOf(h.logs, "autotitle:fail").length >= 1)
+    // An id outside the allowlist is never tracked, so it can never exhaust.
+    assert.equal(logsOf(h.logs, "autotitle:exhausted").length, 0)
     // The derived candidate title legitimately ends in 8 id chars; nothing longer may leak.
     assert.equal(hostText(h).includes("z".repeat(AUTO_TITLE_ID_CHARS + 1)), false)
     assert.equal(hostText(h).includes(MARKER), false)
@@ -680,7 +723,7 @@ describe("auto-title retry budget", () => {
     assert.equal(claims, 1)
   })
 
-  test("a titled session never calls the claim or describeSession", async () => {
+  test("a titled session never calls the claim or the lookup", async () => {
     const h = makeHarness()
     let claims = 0
     let describes = 0
@@ -688,10 +731,10 @@ describe("auto-title retry budget", () => {
       claims += 1
       return candidate
     })
-    h.deps.describeSession = async () => {
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
       describes += 1
       return {}
-    }
+    } }
 
     await handleSessionEvent(
       {
@@ -711,6 +754,453 @@ describe("auto-title retry budget", () => {
     assert.equal(claims, 0)
     assert.equal(describes, 0)
     assert.equal(attempts.size, 0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Bounded host calls and logs for a failing NEW session (S1), stale membership (S2)
+// ---------------------------------------------------------------------------
+
+function failingLookup(h: Harness, maxFailures: number): { calls: () => number } {
+  let calls = 0
+  h.deps.describe = {
+    maxFailures,
+    lookup: async () => {
+      calls += 1
+      throw new Error(`host lookup exploded ${MARKER}`)
+    },
+  }
+  return { calls: () => calls }
+}
+
+describe("lookup budget for a failing NEW session", () => {
+  test("many events: exactly `budget` host lookups, one sync:fail, one describe:exhausted, one condition line", async () => {
+    const h = makeHarness()
+    const seed = seedRegistry({ ses_other: { name: "other", summary: "other" } })
+    const lookups = failingLookup(h, DESCRIBE_BUDGET)
+
+    for (let i = 0; i < DESCRIBE_BUDGET * 3; i += 1) {
+      assert.equal(await handleSessionEvent(bareRenamed("ses_flood"), h.deps), null)
+    }
+
+    assert.equal(lookups.calls(), DESCRIBE_BUDGET)
+    assert.equal(logsOf(h.logs, "sync:fail").length, 1)
+    const exhausted = logsOf(h.logs, "describe:exhausted")
+    assert.equal(exhausted.length, 1)
+    assert.deepEqual(exhausted[0]?.fields, {
+      sessionId: "ses_flood",
+      failures: DESCRIBE_BUDGET,
+      suppressedRepeats: DESCRIBE_BUDGET - 1,
+    })
+    assert.equal(h.logs.length, 2, "no other log lines are produced by the flood")
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+    assert.equal(h.stderr.length, 1)
+    assert.equal(readRegistryText(), seed, "the session stays unregistered")
+    assert.equal(hostText(h).includes(MARKER), false)
+  })
+
+  test("a budget of 1 makes exactly one lookup and one sync:fail however many events follow", async () => {
+    const h = makeHarness()
+    const lookups = failingLookup(h, 1)
+
+    for (let i = 0; i < 5; i += 1) await handleSessionEvent(bareRenamed("ses_one"), h.deps)
+
+    assert.equal(lookups.calls(), 1)
+    assert.equal(logsOf(h.logs, "sync:fail").length, 1)
+    assert.equal(logsOf(h.logs, "describe:exhausted").length, 1)
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+  })
+
+  test("after exhaustion a complete untitled event registers the session without a lookup and clears the membership", async () => {
+    const h = makeHarness()
+    const lookups = failingLookup(h, DESCRIBE_BUDGET)
+    for (let i = 0; i < DESCRIBE_BUDGET + 2; i += 1) await handleSessionEvent(bareRenamed("ses_heal"), h.deps)
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+
+    const outcome = await handleSessionEvent(untitledUpdate("ses_heal"), h.deps)
+
+    assert.equal(outcome?.action, "created")
+    const entry = await entryOf("ses_heal")
+    assert.equal(entry?.directory, DIRECTORY)
+    assert.equal(entry?.projectId, "proj_test")
+    assert.equal(entry?.name, undefined)
+    assert.equal(lookups.calls(), DESCRIBE_BUDGET, "the spent budget stops host lookups")
+    assert.deepEqual(codes(h.health), [])
+  })
+
+  test("after exhaustion a title-bearing complete event registers the session and resets its lookup count", async () => {
+    const h = makeHarness()
+    failingLookup(h, DESCRIBE_BUDGET)
+    for (let i = 0; i < DESCRIBE_BUDGET + 1; i += 1) await handleSessionEvent(bareRenamed("ses_titled"), h.deps)
+    assert.equal(h.health.lookupFailureCount("ses_titled"), DESCRIBE_BUDGET)
+
+    const outcome = await handleSessionEvent(
+      {
+        type: "session.created",
+        data: { sessionID: "ses_titled", title: "now-titled", projectID: "p", location: { directory: "/d" } },
+      },
+      h.deps,
+    )
+
+    assert.equal(outcome?.action, "created")
+    assert.equal((await entryOf("ses_titled"))?.name, "now-titled")
+    assert.deepEqual(codes(h.health), [])
+    assert.equal(h.health.lookupFailureCount("ses_titled"), 0)
+  })
+
+  test("a deleted exhausted session leaves the set and its lookup count", async () => {
+    const h = makeHarness()
+    failingLookup(h, 1)
+    await handleSessionEvent(bareRenamed("ses_gone"), h.deps)
+    assert.equal(h.health.lookupFailureCount("ses_gone"), 1)
+
+    await handleSessionEvent(deletedEvent("ses_gone"), h.deps)
+
+    assert.deepEqual(codes(h.health), [])
+    assert.equal(h.health.lookupFailureCount("ses_gone"), 0)
+  })
+
+  test("an EXISTING entry is bounded too: exactly `budget` lookups, one lookup-failed line, one exhausted line", async () => {
+    const h = makeHarness()
+    seedRegistry({ ses_exist: { directory: "/kept/dir", projectId: "kept_proj", summary: "kept" } })
+    const lookups = failingLookup(h, DESCRIBE_BUDGET)
+
+    for (let i = 0; i < DESCRIBE_BUDGET * 3; i += 1) {
+      assert.equal((await handleSessionEvent(bareRenamed("ses_exist"), h.deps))?.action, "skipped")
+    }
+
+    assert.equal(lookups.calls(), DESCRIBE_BUDGET)
+    assert.equal(logsOf(h.logs, "describe:lookup-failed").length, 1)
+    assert.equal(logsOf(h.logs, "describe:exhausted").length, 1)
+    assert.deepEqual(codes(h.health), [])
+  })
+
+  test("a lookup that succeeds resets the count: a later failure streak starts again with its own log line", async () => {
+    const h = makeHarness()
+    seedRegistry({ ses_exist: { directory: "/kept/dir", projectId: "kept_proj", summary: "kept" } })
+    let healthy = false
+    let calls = 0
+    h.deps.describe = {
+      maxFailures: DESCRIBE_BUDGET,
+      lookup: async () => {
+        calls += 1
+        if (!healthy) throw new Error(`host lookup exploded ${MARKER}`)
+        return { title: "", directory: "/kept/dir", projectId: "kept_proj" }
+      },
+    }
+
+    await handleSessionEvent(bareRenamed("ses_exist"), h.deps)
+    assert.equal(logsOf(h.logs, "describe:lookup-failed").length, 1)
+    healthy = true
+    await handleSessionEvent(bareRenamed("ses_exist"), h.deps)
+    assert.equal(h.health.lookupFailureCount("ses_exist"), 0)
+    healthy = false
+    await handleSessionEvent(bareRenamed("ses_exist"), h.deps)
+
+    assert.equal(calls, 3)
+    assert.equal(logsOf(h.logs, "describe:lookup-failed").length, 2)
+  })
+})
+
+describe("hollow-registration guard (a NEW session lacking directory or projectId)", () => {
+  const CASES: ReadonlyArray<{ name: string; data: (id: string) => Record<string, unknown> }> = [
+    { name: "directory present, projectId missing", data: (id) => ({ sessionID: id, location: { directory: "/d" } }) },
+    { name: "projectId present, directory missing", data: (id) => ({ sessionID: id, projectID: "p" }) },
+    {
+      name: "title and directory present, projectId missing",
+      data: (id) => ({ sessionID: id, title: "t", location: { directory: "/d" } }),
+    },
+    { name: "title and projectId present, directory missing", data: (id) => ({ sessionID: id, title: "t", projectID: "p" }) },
+  ]
+  for (const c of CASES) {
+    test(`${c.name}: skipped, registry unchanged, condition raised`, async () => {
+      const h = makeHarness()
+      const seed = seedRegistry({ ses_other: { name: "other", summary: "other" } })
+      failingLookup(h, DESCRIBE_BUDGET)
+
+      const outcome = await handleSessionEvent({ type: "session.updated", data: c.data("ses_new") }, h.deps)
+
+      assert.equal(outcome, null)
+      assert.equal(readRegistryText(), seed)
+      assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+    })
+  }
+})
+
+describe("stale session-describe-failed membership", () => {
+  test("a failed new session that later registers from a complete untitled event clears the condition (no claim configured)", async () => {
+    const h = makeHarness()
+    let healthy = false
+    h.deps.describe = {
+      maxFailures: DESCRIBE_BUDGET,
+      lookup: async () => {
+        if (!healthy) throw new Error(`host lookup exploded ${MARKER}`)
+        return { title: "", directory: "", projectId: "" }
+      },
+    }
+    await handleSessionEvent(bareRenamed("ses_late"), h.deps)
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+
+    // The lookup still fails, but the event itself now carries directory and projectId.
+    const outcome = await handleSessionEvent(untitledUpdate("ses_late"), h.deps)
+
+    assert.equal(outcome?.action, "created")
+    assert.equal((await entryOf("ses_late"))?.name, undefined)
+    assert.deepEqual(codes(h.health), [])
+  })
+
+  test("same when auto-title fails for the session after it registers", async () => {
+    const h = makeHarness()
+    failingLookup(h, DESCRIBE_BUDGET)
+    useClaim(h, DEFAULT_MAX_ATTEMPTS, async () => {
+      throw new Error(`claim exploded ${MARKER}`)
+    })
+    await handleSessionEvent(bareRenamed("ses_late"), h.deps)
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+
+    const outcome = await handleSessionEvent(untitledCreated("ses_late"), h.deps)
+
+    assert.equal(outcome?.action, "created")
+    assert.deepEqual(codes(h.health), [])
+  })
+
+  test("a lookup that completes without a title also clears the membership (event still lacks dir/projectId)", async () => {
+    const h = makeHarness()
+    let healthy = false
+    h.deps.describe = {
+      maxFailures: DESCRIBE_BUDGET,
+      lookup: async () => {
+        if (!healthy) throw new Error(`host lookup exploded ${MARKER}`)
+        return { title: "", directory: "/real/dir", projectId: "proj_real" }
+      },
+    }
+    await handleSessionEvent(bareRenamed("ses_back"), h.deps)
+    healthy = true
+
+    const outcome = await handleSessionEvent(bareRenamed("ses_back"), h.deps)
+
+    assert.equal(outcome?.action, "created")
+    assert.equal((await entryOf("ses_back"))?.directory, "/real/dir")
+    assert.deepEqual(codes(h.health), [])
+  })
+})
+
+describe("lookup merge and remaining lookup-failure branches", () => {
+  test("event fields win over the live lookup; only missing fields are filled and the title is trimmed", async () => {
+    const h = makeHarness()
+    h.deps.describe = {
+      maxFailures: DESCRIBE_BUDGET,
+      lookup: async () => ({ title: "  live-title  ", directory: "/live/dir", projectId: "live_proj" }),
+    }
+
+    const a = await handleSessionEvent(
+      { type: "session.updated", data: { sessionID: "ses_a", title: "event-title" } },
+      h.deps,
+    )
+    const b = await handleSessionEvent(
+      { type: "session.updated", data: { sessionID: "ses_b", projectID: "event_proj", location: { directory: "/event/dir" } } },
+      h.deps,
+    )
+
+    assert.equal(a?.action, "created")
+    const entryA = await entryOf("ses_a")
+    assert.equal(entryA?.name, "event-title")
+    assert.equal(entryA?.directory, "/live/dir")
+    assert.equal(entryA?.projectId, "live_proj")
+    assert.equal(b?.action, "created")
+    const entryB = await entryOf("ses_b")
+    assert.equal(entryB?.name, "live-title", "the title comes from the lookup, trimmed")
+    assert.equal(entryB?.directory, "/event/dir")
+    assert.equal(entryB?.projectId, "event_proj")
+  })
+
+  test("an id outside the allowlist on an EXISTING entry: every lookup failure is logged (no bookkeeping to dedupe)", async () => {
+    const h = makeHarness()
+    seedRegistry({ [HOSTILE_ID]: { directory: "/kept/dir", projectId: "kept_proj", summary: "kept" } })
+    const lookups = failingLookup(h, 1)
+
+    for (let i = 0; i < 3; i += 1) await handleSessionEvent(bareRenamed(HOSTILE_ID), h.deps)
+
+    assert.equal(lookups.calls(), 3)
+    const failed = logsOf(h.logs, "describe:lookup-failed")
+    assert.equal(failed.length, 3)
+    for (const f of failed) assert.equal(f.fields.sessionId, SESSION_ID_PLACEHOLDER)
+    assert.equal(logsOf(h.logs, "describe:exhausted").length, 0)
+  })
+
+  test("a spent budget for a session whose entry vanished still skips the registration, with a distinct cause token", async () => {
+    const h = makeHarness()
+    seedRegistry({ ses_vanish: { directory: "/kept/dir", projectId: "kept_proj", summary: "kept" } })
+    failingLookup(h, 1)
+    await handleSessionEvent(bareRenamed("ses_vanish"), h.deps)
+    assert.equal(h.health.lookupFailureCount("ses_vanish"), 1)
+    seedRegistry({ ses_other: { name: "other", summary: "other" } })
+
+    const outcome = await handleSessionEvent(bareRenamed("ses_vanish"), h.deps)
+
+    assert.equal(outcome, null)
+    assert.equal(await entryOf("ses_vanish"), undefined)
+    const failures = logsOf(h.logs, "sync:fail")
+    assert.equal(failures.length, 1)
+    assert.equal(failures[0]?.fields.error, "SessionDescribeError")
+    assert.equal(failures[0]?.fields.cause, "DESCRIBE_BUDGET_SPENT")
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+  })
+
+  test("the condition detail points at the lines that carry the ids", async () => {
+    const h = makeHarness()
+    failingLookup(h, 1)
+    await handleSessionEvent(bareRenamed("ses_detail"), h.deps)
+
+    assert.ok(h.stderr[0]?.includes("sync:fail"))
+    assert.ok(h.stderr[0]?.includes("describe:exhausted"))
+    assert.equal(h.stderr[0]?.includes("ses_detail"), false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Bookkeeping only for allowlisted ids and capped host titles (S3)
+// ---------------------------------------------------------------------------
+
+describe("host-controlled values are bounded", () => {
+  test("an id outside the allowlist gets no counters, sets or condition (claim failures)", async () => {
+    const h = makeHarness()
+    let claims = 0
+    const attempts = useClaim(h, 1, async () => {
+      claims += 1
+      throw new Error(`claim exploded ${MARKER}`)
+    })
+
+    for (let i = 0; i < 3; i += 1) await handleSessionEvent(untitledUpdate(HOSTILE_ID), h.deps)
+
+    assert.equal(attempts.size, 0, "no map growth for an oversize id")
+    assert.deepEqual(codes(h.health), [])
+    assert.equal(h.stderr.length, 0)
+    assert.equal(claims, 3, "no budget bookkeeping: every event makes its single best-effort attempt")
+    assert.equal(logsOf(h.logs, "autotitle:exhausted").length, 0)
+    for (const f of logsOf(h.logs, "autotitle:fail")) assert.equal(f.fields.sessionId, SESSION_ID_PLACEHOLDER)
+  })
+
+  test("an id outside the allowlist gets no lookup counters, sets or condition (hollow registration skipped, logged every time)", async () => {
+    const h = makeHarness()
+    seedRegistry({ ses_other: { name: "other", summary: "other" } })
+    const lookups = failingLookup(h, 1)
+
+    for (let i = 0; i < 3; i += 1) assert.equal(await handleSessionEvent(bareRenamed(HOSTILE_ID), h.deps), null)
+
+    assert.equal(h.health.lookupFailureCount(HOSTILE_ID), 0)
+    assert.deepEqual(codes(h.health), [])
+    assert.equal(lookups.calls(), 3)
+    const failures = logsOf(h.logs, "sync:fail")
+    assert.equal(failures.length, 3)
+    for (const f of failures) assert.equal(f.fields.sessionId, SESSION_ID_PLACEHOLDER)
+    assert.equal(Object.keys((await readRegistry()).sessions).join(","), "ses_other")
+  })
+
+  test("autotitle:ok caps and escapes a hostile host title", async () => {
+    const h = makeHarness()
+    const hostileTitle = `a\nb${"t".repeat(500)}`
+    useClaim(h, 1, async () => hostileTitle)
+
+    await handleSessionEvent(untitledCreated("ses_title"), h.deps)
+
+    const ok = logsOf(h.logs, "autotitle:ok")
+    assert.equal(ok.length, 1)
+    const logged = String(ok[0]?.fields.title)
+    assert.ok(logged.startsWith("a\\u000ab"), `control characters are escaped: ${logged.slice(0, 12)}`)
+    assert.equal(logged.includes("\n"), false)
+    // Exactly the first LOG_TITLE_MAX_CHARS characters survive (a, newline, b and 197 t), escaped.
+    assert.equal(logged, `a\\u000ab${"t".repeat(LOG_TITLE_MAX_CHARS - 3)}`)
+  })
+
+  test("autotitle:ok carries the id token and the derived title (full field set)", async () => {
+    const h = makeHarness()
+    useClaim(h, 1, async (_id, candidate) => candidate)
+
+    await handleSessionEvent(untitledCreated("ses_okay"), h.deps)
+
+    assert.deepEqual(logsOf(h.logs, "autotitle:ok")[0]?.fields, {
+      sessionId: "ses_okay",
+      title: deriveAutoTitle(DIRECTORY, "ses_okay"),
+    })
+  })
+
+  test("autotitle:ok with a hostile id carries the placeholder token", async () => {
+    const h = makeHarness()
+    useClaim(h, 1, async (_id, candidate) => candidate)
+
+    await handleSessionEvent(untitledCreated(HOSTILE_ID), h.deps)
+
+    const ok = logsOf(h.logs, "autotitle:ok")
+    assert.equal(ok.length, 1)
+    assert.equal(ok[0]?.fields.sessionId, SESSION_ID_PLACEHOLDER)
+  })
+
+  test("autotitle:fail carries the full field set including the derived title", async () => {
+    const h = makeHarness()
+    useClaim(h, 2, async () => {
+      throw new Error(`claim exploded ${MARKER}`)
+    })
+
+    await handleSessionEvent(untitledCreated("ses_fail"), h.deps)
+
+    const probe = new AutoTitleError("ses_fail", 1, 2, new Error("x"))
+    assert.deepEqual(logsOf(h.logs, "autotitle:fail")[0]?.fields, {
+      sessionId: "ses_fail",
+      title: deriveAutoTitle(DIRECTORY, "ses_fail"),
+      attempt: 1,
+      error: "AutoTitleError",
+      component: "session-registry-sync",
+      maxAttempts: 2,
+      cause: "Error",
+      remediation: probe.remediation,
+    })
+  })
+})
+
+describe("titled event cleanup on the created path", () => {
+  test("a TITLED session.created removes the counter, the exhausted membership and the lookup count of a known session", async () => {
+    const h = makeHarness()
+    const attempts = useClaim(h, 1, async () => {
+      throw new Error(`claim exploded ${MARKER}`)
+    })
+    failingLookup(h, DESCRIBE_BUDGET)
+    await handleSessionEvent(untitledCreated("ses_x"), h.deps)
+    assert.equal(attempts.get("ses_x"), 1)
+    assert.deepEqual(codes(h.health), [AUTOTITLE_CONDITION])
+    h.health.countLookupFailure("ses_x")
+
+    const outcome = await handleSessionEvent(
+      {
+        type: "session.created",
+        data: { sessionID: "ses_x", title: "given", projectID: "p", location: { directory: "/d" } },
+      },
+      h.deps,
+    )
+
+    assert.equal(outcome?.action, "created")
+    assert.equal(attempts.has("ses_x"), false)
+    assert.deepEqual(codes(h.health), [])
+    assert.equal(h.health.lookupFailureCount("ses_x"), 0)
+  })
+
+  test("a TITLED session.updated does the same on the updated path", async () => {
+    const h = makeHarness()
+    const attempts = useClaim(h, 1, async () => {
+      throw new Error(`claim exploded ${MARKER}`)
+    })
+    await handleSessionEvent(untitledCreated("ses_x"), h.deps)
+
+    await handleSessionEvent(
+      {
+        type: "session.updated",
+        data: { sessionID: "ses_x", title: "given", projectID: "p", location: { directory: "/d" } },
+      },
+      h.deps,
+    )
+
+    assert.equal(attempts.has("ses_x"), false)
+    assert.deepEqual(codes(h.health), [])
   })
 })
 
@@ -829,6 +1319,77 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     const logText = readFileSync(join(stateDir, LOG_FILENAME), "utf8")
     assert.equal(logText.includes(MARKER), false)
     assert.equal(logText.split("\n").filter((l) => l.includes('"autotitle:exhausted"')).length, 1)
+  })
+
+  test("setup wires the lookup budget: a failing session.get is asked exactly the configured number of times", async () => {
+    process.env[MAX_ATTEMPTS_VAR] = "2"
+    mock.method(process.stderr, "write", () => true)
+    const drained: { resolve?: () => void; promise?: Promise<void> } = {}
+    drained.promise = new Promise<void>((resolve) => {
+      drained.resolve = resolve
+    })
+    let gets = 0
+    const ctx = parkedCtx(
+      undefined,
+      {
+        get: async () => {
+          gets += 1
+          throw new Error(`get exploded ${MARKER}`)
+        },
+        update: async () => undefined,
+      },
+      Array.from({ length: 6 }, () => bareRenamed("ses_getfail")),
+      () => drained.resolve?.(),
+    )
+
+    const dispose = await plugin.setup(ctx)
+    try {
+      await awaitReady(drained.promise, "event stream drained")
+    } finally {
+      await dispose()
+    }
+
+    assert.equal(gets, 2)
+    const logText = readFileSync(join(stateDir, LOG_FILENAME), "utf8")
+    assert.equal(logText.includes(MARKER), false)
+    assert.equal(logText.split("\n").filter((l) => l.includes('"describe:exhausted"')).length, 1)
+  })
+
+  test("setup claim never overwrites a title the host already has (session.update is not called)", async () => {
+    const drained: { resolve?: () => void; promise?: Promise<void> } = {}
+    drained.promise = new Promise<void>((resolve) => {
+      drained.resolve = resolve
+    })
+    let gets = 0
+    let updates = 0
+    const ctx = parkedCtx(
+      undefined,
+      {
+        // Call 1 is the registration lookup (still untitled); call 2 is the claim, by which time
+        // the host session has been titled by someone else.
+        get: async () => {
+          gets += 1
+          return gets === 1 ? { title: "" } : { title: "host-title" }
+        },
+        update: async () => {
+          updates += 1
+          return undefined
+        },
+      },
+      [untitledCreated("ses_host")],
+      () => drained.resolve?.(),
+    )
+
+    const dispose = await plugin.setup(ctx)
+    try {
+      await awaitReady(drained.promise, "event stream drained")
+    } finally {
+      await dispose()
+    }
+
+    assert.equal(gets, 2)
+    assert.equal(updates, 0)
+    assert.equal((await entryOf("ses_host"))?.name, "host-title")
   })
 
   test("a host without session.get/update keeps the single autotitle:unavailable log", async () => {

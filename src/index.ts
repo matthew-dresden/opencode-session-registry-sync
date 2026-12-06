@@ -27,11 +27,16 @@
  *    later such events within a bounded per-session budget
  *    (`autoTitle.attempts` counts failed attempts across both event kinds;
  *    SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS, default 3), so events
- *    cannot storm the API. A counter is removed on success, on session
- *    deletion and when the session is found already named; an exhausted
- *    session's counter is kept so the budget is not re-spent, and any counter
- *    otherwise lives until process exit (the map holds at most one small
- *    entry per session this instance has seen).
+ *    cannot storm the API. A counter is removed on a successful auto-title,
+ *    on session deletion, when the session is found already named, and
+ *    whenever an event leaves the session with a title (a manual rename or a
+ *    title from the live lookup); only an exhausted session that never gets a
+ *    title keeps its counter, so the budget is not re-spent, and any other
+ *    counter lives until process exit. Counters, condition sets and lookup
+ *    counts are kept only for session ids that match the allowlist (at most
+ *    64 chars of [A-Za-z0-9_.-]); for any
+ *    other id nothing is kept: its claim is attempted once per event, a
+ *    failure is logged but never counted, and no condition is raised.
  * 7. Manual renames are the primary naming flow: the rename event itself is
  *    the authoritative name change; the trail is re-resolution support, not
  *    a second identity.
@@ -84,18 +89,35 @@
  * session lookup failed for a NEW session whose event lacks directory or
  * projectId, so its registration was skipped instead of creating a hollow
  * entry) and `autotitle-failed` (a session could not be auto-titled within
- * its attempt budget and is unaddressable by find_session until it is renamed
- * or the plugin restarts). Both are per-session: SyncHealth keeps the set of
- * sessions behind each, a session leaves its set when its lookup completes,
- * it is auto-titled or renamed with a title (or found named), or it is
- * deleted, and the condition clears only when its set is empty, so one
- * session recovering never masks another. Their details are generic and carry
- * no session id (the `autotitle:exhausted` and `sync:fail` log lines do, as
- * allowlisted tokens capped at 64 chars, else a fixed placeholder). A lookup
- * failure that does not skip a registration (the session already has an
- * entry, or the event carries directory and projectId) is logged once per
- * session as `describe:lookup-failed` and the event proceeds with its own
- * fields, so a title-bearing update is never lost. A dropped event stream is
+ * its attempt budget and is unaddressable by find_session until it gets a
+ * title another way). Both are per-session: SyncHealth keeps the set of
+ * sessions behind each and the condition clears only when its set is empty,
+ * so one session recovering never masks another. A session leaves the
+ * `session-describe-failed` set when it is registered (any successful
+ * registry write for it, even from an event that carries directory and
+ * projectId itself), when an event leaves it with a title, when it is found
+ * named, and when it is deleted; it leaves the `autotitle-failed` set when an
+ * event leaves it with a title (a manual rename or a title from the live
+ * lookup), when it is found named, and when it is deleted (an exhausted
+ * session is never auto-titled again). Their details are generic and carry
+ * no session id (the `autotitle:exhausted`, `describe:exhausted` and
+ * `sync:fail` log lines do, as allowlisted tokens capped at 64 chars, else a
+ * fixed placeholder). The `sync:fail` line of a skipped registration is
+ * logged once per session until it is registered, renamed with a title, found
+ * named, or deleted. Failed lookups are counted per session against the same
+ * budget as auto-title (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS: it
+ * bounds both auto-title attempts and lookup failures per session); once the
+ * count reaches it the host is no longer asked for that session
+ * (`describe:exhausted`, once, with the number of suppressed repeats), the
+ * session stays unregistered and keeps its set membership until a complete
+ * event registers it, it is found named, or it is deleted. A lookup failure
+ * that does not skip a registration (the session already has an entry, or the
+ * event carries directory and projectId) is logged as
+ * `describe:lookup-failed` once per session until its lookup succeeds or it
+ * is renamed with a title, found named, or deleted, and the event proceeds
+ * with its own fields, so a title-bearing update is never lost. Host titles
+ * written to a log field are escaped and capped at 200 chars. A dropped event
+ * stream is
  * resubscribed with backoff before it is declared dead. If a loud channel
  * itself fails (a throwing stderr writer or log sink handler) a last-resort
  * `session-registry-sync: ERROR ...` line goes straight to process stderr.
@@ -168,8 +190,10 @@ const DEFAULT_STREAM_RETRY_MS = 1000
 const DEFAULT_STREAM_HEALTHY_MS = 60_000
 
 /**
- * Auto-title attempts per untitled session before the session is given up on
- * (the `autotitle-failed` condition is reported). Override with
+ * Per-session budget of failed host calls: auto-title attempts per untitled
+ * session (the `autotitle-failed` condition is reported when it is spent) and
+ * failed session lookups per session (`describe:exhausted` is logged and the
+ * host is no longer asked for that session). Override with
  * SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS (integer >= 1; an invalid
  * value fails plugin startup with a ConfigError).
  */
@@ -185,6 +209,9 @@ const RENAMED_FROM_LIMIT = 10
 
 /** Chars of the session id used for the derived auto-title suffix. */
 const AUTO_TITLE_ID_CHARS = 8
+
+/** Cap (chars) on a host-supplied session title written to a log field. */
+const LOG_TITLE_MAX_CHARS = 200
 
 /** Derived auto-title format: <project-dir-basename>-<session-id-short>. */
 export function deriveAutoTitle(directory: string, sessionId: string): string {
@@ -422,36 +449,28 @@ export interface DegradedCondition {
   detail: string
 }
 
-const DEGRADED_CODES: ReadonlySet<string> = new Set<DegradedCode>([
-  "event-stream-dead",
-  "registry-unreadable",
-  "log-sink-failed",
-  "session-describe-failed",
-  "autotitle-failed",
-])
-
-/**
- * Per-session membership sets. The two per-session conditions use the
- * condition code as their scope (the set holds the sessions that keep the
- * condition active); `describe-lookup-logged` only de-duplicates the
- * lookup-failure log line per session and never raises a condition.
- */
-type SubjectScope = DegradedCode | "describe-lookup-logged"
-
 /**
  * In-process registry of active degraded conditions. `report` is idempotent
  * per code and returns true only when the condition newly becomes degraded,
  * so callers emit exactly one stderr line per transition.
  *
- * Per-session conditions also keep a set of the sessions behind them
+ * The two per-session conditions (`session-describe-failed`,
+ * `autotitle-failed`) also keep the set of sessions behind them
  * (`addSubject`); `removeSubject` and `forgetSession` clear such a condition
  * only when its set becomes empty, so one session recovering never masks
- * another that is still failing. The sets hold session ids only and are
- * pruned as sessions recover, are renamed with a title, or are deleted.
+ * another that is still failing. `addSubject` returning true also serves as
+ * the once-per-session gate for the `sync:fail` line of a skipped
+ * registration. SyncHealth additionally counts host lookup failures per
+ * session (the lookup budget). The sets and counters hold session ids only,
+ * and callers keep them only for allowlisted ids (see isTrackedSessionId).
+ * A session leaves the condition set when it is registered, and leaves the
+ * sets and the counter when an event leaves it with a title, it is found
+ * named, or it is deleted; a successful lookup only resets the counter.
  */
 export class SyncHealth {
   private readonly active = new Map<DegradedCode, { since: number; detail: string }>()
-  private readonly subjects = new Map<SubjectScope, Set<string>>()
+  private readonly subjects = new Map<DegradedCode, Set<string>>()
+  private readonly lookupFailures = new Map<string, number>()
 
   report(code: DegradedCode, detail: string): boolean {
     if (this.active.has(code)) return false
@@ -459,32 +478,51 @@ export class SyncHealth {
     return true
   }
 
+  /** Clears a condition that has no per-session set (the three global conditions). */
   clear(code: DegradedCode): void {
     this.active.delete(code)
-    this.subjects.delete(code)
   }
 
-  /** Adds a session to a scope's set; true when it was not a member before. */
-  addSubject(scope: SubjectScope, sessionId: string): boolean {
-    const members = this.subjects.get(scope) ?? new Set<string>()
+  /** Adds a session to a condition's set; true when it was not a member before. */
+  addSubject(code: DegradedCode, sessionId: string): boolean {
+    const members = this.subjects.get(code) ?? new Set<string>()
     const added = !members.has(sessionId)
     members.add(sessionId)
-    this.subjects.set(scope, members)
+    this.subjects.set(code, members)
     return added
   }
 
-  /** Removes a session from a scope's set; an emptied set clears its condition. */
-  removeSubject(scope: SubjectScope, sessionId: string): void {
-    const members = this.subjects.get(scope)
-    if (!members?.delete(sessionId)) return
+  /** Removes a session from a condition's set; an emptied set clears the condition. */
+  removeSubject(code: DegradedCode, sessionId: string): void {
+    const members = this.subjects.get(code)
+    if (!members) return
+    members.delete(sessionId)
     if (members.size > 0) return
-    this.subjects.delete(scope)
-    if (DEGRADED_CODES.has(scope)) this.active.delete(scope as DegradedCode)
+    this.subjects.delete(code)
+    this.active.delete(code)
   }
 
-  /** Removes a session from every scope (recovered, renamed with a title, or deleted). */
+  /** Counts one failed host lookup for a session and returns the new count. */
+  countLookupFailure(sessionId: string): number {
+    const next = (this.lookupFailures.get(sessionId) ?? 0) + 1
+    this.lookupFailures.set(sessionId, next)
+    return next
+  }
+
+  /** Failed host lookups counted for a session since its last success or forget. */
+  lookupFailureCount(sessionId: string): number {
+    return this.lookupFailures.get(sessionId) ?? 0
+  }
+
+  /** A host lookup for the session succeeded: its failure count starts over. */
+  resetLookupFailures(sessionId: string): void {
+    this.lookupFailures.delete(sessionId)
+  }
+
+  /** Removes a session from every set and counter (left with a title, found named, or deleted). */
   forgetSession(sessionId: string): void {
-    for (const scope of [...this.subjects.keys()]) this.removeSubject(scope, sessionId)
+    for (const code of [...this.subjects.keys()]) this.removeSubject(code, sessionId)
+    this.lookupFailures.delete(sessionId)
   }
 
   snapshot(): DegradedCondition[] {
@@ -527,6 +565,15 @@ const SESSION_ID_PLACEHOLDER = "invalid-session-id"
  */
 function sessionToken(raw: unknown): string {
   return typeof raw === "string" && CAUSE_TOKEN_PATTERN.test(raw) ? raw : SESSION_ID_PLACEHOLDER
+}
+
+/**
+ * Only allowlisted session ids get per-session bookkeeping (attempt counters,
+ * condition sets, lookup-failure counts): a host-controlled id outside the
+ * allowlist (or longer than 64 chars) must not become an unbounded map key.
+ */
+function isTrackedSessionId(raw: string): boolean {
+  return CAUSE_TOKEN_PATTERN.test(raw)
 }
 
 /** Escape control characters as \uXXXX so the text stays on one line. */
@@ -725,7 +772,7 @@ export class RegistryReadError extends Error {
 }
 
 const SESSION_DESCRIBE_REMEDIATION =
-  "the host session lookup failed; a registration that needed it is skipped and the session registers on its next update event once the lookup works"
+  "the host session lookup failed; a registration that needed it is skipped and the session registers once the lookup works or a later event carries its directory and project id"
 
 /**
  * The host session lookup needed to complete a registration failed. Carries
@@ -866,6 +913,26 @@ export interface AutoTitleDeps {
   claim: (sessionId: string, candidate: string) => Promise<string>
 }
 
+/**
+ * Live session lookup wiring: the lookup function and its per-session budget
+ * of failed calls travel together (absent in the pure-core validation harness
+ * and on hosts without session.get/update).
+ */
+export interface DescribeDeps {
+  /**
+   * Authoritative session info for the registration path: wire events may be
+   * partial (session.renamed carries only sessionID+title), so registration
+   * fills missing directory/projectId/title from the live session.
+   */
+  lookup: (sessionId: string) => Promise<{
+    title?: string
+    directory?: string
+    projectId?: string
+  }>
+  /** Failed lookups per session before the host is no longer asked (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS). */
+  maxFailures: number
+}
+
 export interface SyncDeps extends HealthChannels {
   daemonId: string
   deviceName: string
@@ -873,16 +940,8 @@ export interface SyncDeps extends HealthChannels {
   heartbeat: number
   /** Auto-title wiring; absent in the pure-core validation harness and on hosts without session.get/update. */
   autoTitle?: AutoTitleDeps
-  /**
-   * Authoritative session info for the registration path: wire events may be
-   * partial (session.renamed carries only sessionID+title), so registration
-   * fills missing directory/projectId/title from the live session.
-   */
-  describeSession?: (sessionId: string) => Promise<{
-    title?: string
-    directory?: string
-    projectId?: string
-  }>
+  /** Live session lookup wiring; absent in the pure-core validation harness and on hosts without session.get/update. */
+  describe?: DescribeDeps
 }
 
 export interface SyncEventOutcome {
@@ -978,35 +1037,51 @@ function hasName(entry: RegistryEntry | undefined): boolean {
 
 /**
  * Drop everything the per-session failure bookkeeping holds for a session:
- * its auto-title attempt counter and its memberships in the per-session
- * condition sets (a condition clears when its set becomes empty). Called when
- * the session is deleted, is found named, or ends an event with a title.
+ * its auto-title attempt counter, its lookup-failure count and its
+ * memberships in the per-session condition sets (a condition clears when its
+ * set becomes empty). Called when the session is deleted, is found named, or
+ * an event leaves it with a title.
  */
 function forgetSession(deps: SyncDeps, sessionId: string): void {
   deps.autoTitle?.attempts.delete(sessionId)
   deps.health.forgetSession(sessionId)
 }
 
+/**
+ * Bookkeeping after an event's registry write succeeded (so the session has an
+ * entry): it leaves the `session-describe-failed` set, and an event that left
+ * it with a title forgets it entirely (attempt counter, lookup failures and
+ * every set).
+ */
+function finishRegistration(deps: SyncDeps, sessionId: string, effectiveTitle: string): void {
+  deps.health.removeSubject("session-describe-failed", sessionId)
+  if (effectiveTitle.length > 0) forgetSession(deps, sessionId)
+}
+
 const AUTOTITLE_FAILED_DETAIL =
   `${PLUGIN_ID}: one or more sessions could not be auto-titled within the attempt budget and are ` +
-  "unaddressable by find_session until each is renamed or the plugin restarts; " +
+  "unaddressable by find_session until each is renamed (or found named) or the plugin restarts; " +
   "the autotitle:exhausted log lines carry the session ids."
 
 const SESSION_DESCRIBE_FAILED_DETAIL =
   `${PLUGIN_ID}: the host session lookup failed for one or more sessions, so their registration was skipped; ` +
-  "each registers on its next update event once the lookup works; " +
-  "the sync:fail log lines (error SessionDescribeError) carry the session ids."
+  "each registers once the lookup works or a later event carries its directory and project id; " +
+  "the sync:fail log lines (error SessionDescribeError) and describe:exhausted lines carry the session ids."
 
 /**
  * Auto-title an untitled session within its bounded attempt budget
- * (`autoTitle.attempts` counts failed attempts per session; an entry is
- * removed on success, on deletion and when the session is found named, and is
- * otherwise retained until process exit). A failed claim is counted and
- * logged and yields '' for this event so a later created or updated event
- * retries; the attempt that spends the budget logs `autotitle:exhausted`
- * once and adds the session to the `autotitle-failed` set. A successful
- * claim forgets the session; an exhausted session's counter stays so the
- * budget is not re-spent.
+ * (`autoTitle.attempts` counts failed attempts per session). A counter is
+ * removed on a successful auto-title (the effective title makes the caller
+ * forget the session), on deletion, when the session is found named, and
+ * whenever an event leaves the session with a title (a manual rename or a
+ * title from the live lookup); only an exhausted session that never gets a
+ * title keeps its counter, so the budget is not re-spent. A failed claim is
+ * counted and logged and yields '' for this event so a later created or
+ * updated event retries; the attempt that spends the budget logs
+ * `autotitle:exhausted` once and adds the session to the `autotitle-failed`
+ * set. A session id outside the allowlist gets no bookkeeping: its claim is
+ * attempted once per event, a failure is logged but never counted, and no
+ * condition is raised.
  */
 async function resolveUntitledName(
   extracted: ExtractedSessionEvent,
@@ -1016,31 +1091,36 @@ async function resolveUntitledName(
   const { attempts, maxAttempts, claim } = deps.autoTitle
   const sessionId = extracted.sessionId
   const token = sessionToken(sessionId)
+  const tracked = isTrackedSessionId(sessionId)
   const spent = attempts.get(sessionId) ?? 0
   if (spent >= maxAttempts) return ""
   const attempt = spent + 1
   const candidate = deriveAutoTitle(extracted.directory, sessionId)
   try {
     const effective = await claim(sessionId, candidate)
-    forgetSession(deps, sessionId)
-    deps.log("autotitle:ok", { sessionId: token, title: effective })
+    deps.log("autotitle:ok", {
+      sessionId: token,
+      title: escapeControl(effective.slice(0, LOG_TITLE_MAX_CHARS)),
+    })
     return effective
   } catch (err: unknown) {
-    attempts.set(sessionId, attempt)
+    if (tracked) attempts.set(sessionId, attempt)
+    // errorFields carries the session id token, the attempt and the budget.
     deps.log("autotitle:fail", {
-      sessionId: token,
       title: candidate,
-      attempt,
       ...errorFields(new AutoTitleError(sessionId, attempt, maxAttempts, err)),
     })
-    if (attempt >= maxAttempts) {
-      deps.log("autotitle:exhausted", { sessionId: token, attempts: attempt })
+    if (tracked && attempt >= maxAttempts) {
+      // Tracked ids are allowlisted tokens already.
+      deps.log("autotitle:exhausted", { sessionId, attempts: attempt })
       deps.health.addSubject("autotitle-failed", sessionId)
       reportDegraded(deps, "autotitle-failed", AUTOTITLE_FAILED_DETAIL)
     }
     return ""
   }
 }
+
+const DESCRIBE_BUDGET_SPENT_CODE = "DESCRIBE_BUDGET_SPENT"
 
 /**
  * Fill missing title/directory/projectId from the live session. Registration
@@ -1050,7 +1130,13 @@ async function resolveUntitledName(
  * through `session-describe-failed`). Otherwise the event proceeds with the
  * fields it has (an existing entry keeps its fields; an event that carries
  * directory and projectId needs nothing more) and the failure is logged once
- * per session. A lookup that completes removes the session from the failure
+ * per session until its lookup succeeds or it is renamed, found named, or
+ * deleted. Failed lookups are counted per session; once the count reaches
+ * the budget the host is no longer asked (`describe:exhausted` is logged
+ * once, with the number of suppressed repeats) and the same decision is made
+ * from the event's own fields. A lookup that completes resets the count (the
+ * session leaves the failure set when its registration succeeds, see
+ * finishRegistration). Session ids outside the allowlist get no counters or
  * sets.
  */
 async function enrichFromLiveSession(
@@ -1058,28 +1144,46 @@ async function enrichFromLiveSession(
   deps: SyncDeps,
   existing: RegistryEntry | undefined,
 ): Promise<ExtractedSessionEvent> {
-  const describe = deps.describeSession
+  const describe = deps.describe
   if (!describe) return extracted
   const missingFields =
     extracted.title.length === 0 ||
     extracted.directory.length === 0 ||
     extracted.projectId.length === 0
   if (!missingFields) return extracted
-  let info: Awaited<ReturnType<typeof describe>>
-  try {
-    info = await describe(extracted.sessionId)
-  } catch (err: unknown) {
-    const failure = new SessionDescribeError(extracted.sessionId, err)
-    const wouldBeHollow =
-      existing === undefined && (extracted.directory.length === 0 || extracted.projectId.length === 0)
-    if (wouldBeHollow) throw failure
-    if (deps.health.addSubject("describe-lookup-logged", extracted.sessionId)) {
-      deps.log("describe:lookup-failed", errorFields(failure))
+  const sessionId = extracted.sessionId
+  const tracked = isTrackedSessionId(sessionId)
+  const wouldBeHollow =
+    existing === undefined && (extracted.directory.length === 0 || extracted.projectId.length === 0)
+  // An untracked id has no count (always 0), so it is never spent.
+  if (deps.health.lookupFailureCount(sessionId) >= describe.maxFailures) {
+    if (wouldBeHollow) {
+      throw new SessionDescribeError(
+        sessionId,
+        Object.assign(new Error("lookup budget spent"), { code: DESCRIBE_BUDGET_SPENT_CODE }),
+      )
     }
     return extracted
   }
-  deps.health.removeSubject("session-describe-failed", extracted.sessionId)
-  deps.health.removeSubject("describe-lookup-logged", extracted.sessionId)
+  let info: Awaited<ReturnType<typeof describe.lookup>>
+  try {
+    info = await describe.lookup(sessionId)
+  } catch (err: unknown) {
+    const failure = new SessionDescribeError(sessionId, err)
+    const failures = tracked ? deps.health.countLookupFailure(sessionId) : 0
+    if (tracked && failures >= describe.maxFailures) {
+      // Tracked ids are allowlisted tokens already.
+      deps.log("describe:exhausted", {
+        sessionId,
+        failures,
+        suppressedRepeats: failures - 1,
+      })
+    }
+    if (wouldBeHollow) throw failure
+    if (!tracked || failures === 1) deps.log("describe:lookup-failed", errorFields(failure))
+    return extracted
+  }
+  deps.health.resetLookupFailures(sessionId)
   return {
     ...extracted,
     title: extracted.title.length > 0 ? extracted.title : (info.title?.trim() ?? ""),
@@ -1125,7 +1229,7 @@ async function applySessionCreated(
     }
     return file
   })
-  if (effectiveTitle.length > 0) forgetSession(deps, extracted.sessionId)
+  finishRegistration(deps, extracted.sessionId, effectiveTitle)
   return outcome ?? { action: "skipped", sessionId: extracted.sessionId }
 }
 
@@ -1207,7 +1311,7 @@ async function applySessionUpdated(
     outcome = { action: "skipped", sessionId: claimed.sessionId }
     return undefined
   })
-  if (effectiveTitle.length > 0) forgetSession(deps, extracted.sessionId)
+  finishRegistration(deps, extracted.sessionId, effectiveTitle)
   return outcome ?? { action: "skipped", sessionId: extracted.sessionId }
 }
 
@@ -1238,16 +1342,24 @@ export async function handleSessionEvent(
     deps.health.clear("registry-unreadable")
     return outcome
   } catch (err: unknown) {
-    deps.log("sync:fail", {
-      kind: extracted.kind,
-      sessionId: sessionToken(extracted.sessionId),
-      ...errorFields(err),
-    })
+    // A skipped registration (SessionDescribeError) is logged once per
+    // session until it recovers; the session id must be allowlisted to be
+    // tracked at all, otherwise every occurrence is logged and no condition
+    // is raised.
+    const tracked = isTrackedSessionId(extracted.sessionId)
+    const describeSkip = err instanceof SessionDescribeError
+    const firstSkip = describeSkip && tracked && deps.health.addSubject("session-describe-failed", extracted.sessionId)
+    if (!describeSkip || !tracked || firstSkip) {
+      deps.log("sync:fail", {
+        kind: extracted.kind,
+        sessionId: sessionToken(extracted.sessionId),
+        ...errorFields(err),
+      })
+    }
     if (err instanceof RegistryCorruptError || err instanceof RegistryReadError) {
       reportDegraded(deps, "registry-unreadable", err.message)
     }
-    if (err instanceof SessionDescribeError) {
-      deps.health.addSubject("session-describe-failed", extracted.sessionId)
+    if (describeSkip && tracked) {
       reportDegraded(deps, "session-describe-failed", SESSION_DESCRIBE_FAILED_DETAIL)
     }
     return null
@@ -1802,7 +1914,7 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
         return candidate
       },
     }
-    deps.describeSession = async (sessionId) => {
+    const lookup: DescribeDeps["lookup"] = async (sessionId) => {
       const info = (await sessionGet.call(ctx.session, { sessionID: sessionId })) as
         | {
             title?: unknown
@@ -1825,6 +1937,7 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
       const projectId = typeof info?.projectID === "string" ? info.projectID : ""
       return { title, directory, projectId }
     }
+    deps.describe = { lookup, maxFailures: autoTitleBudget }
   } else {
     deps.log("autotitle:unavailable", {})
   }
