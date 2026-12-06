@@ -41,7 +41,7 @@ describe("evaluateTarballMembers allowlist", () => {
     it(`flags ${member} as an unexpected tarball member`, () => {
       const violations: string[] = evaluateTarballMembers([...allowedEntries, member], cleanContent)
       assert.deepEqual(violations, [
-        `UNEXPECTED TARBALL MEMBER: ${member} (not in the allowlist; add it deliberately to ALLOWED_MEMBERS if it must ship)`,
+        `UNEXPECTED TARBALL MEMBER: ${JSON.stringify(member)} (not in the allowlist; add it deliberately to ALLOWED_MEMBERS if it must ship)`,
       ])
     })
   }
@@ -50,6 +50,35 @@ describe("evaluateTarballMembers allowlist", () => {
     const entries = allowedEntries.filter((entry) => entry !== "package/NOTICE")
     const violations: string[] = evaluateTarballMembers(entries, cleanContent)
     assert.deepEqual(violations, ["MISSING REQUIRED FILE: NOTICE"])
+  })
+
+  // Names are compared raw: no trimming, no directory filtering, no case
+  // folding. Anything that is not an exact allowlist match is unexpected, and
+  // the violation shows the raw name JSON-quoted so odd characters are visible.
+  const oddNames = [
+    { label: "trailing space", name: "package/src/index.ts " },
+    { label: "leading space", name: "package/ src/index.ts" },
+    { label: "directory", name: "package/src/" },
+    { label: "tab", name: "package/src/in\tdex.ts" },
+    { label: "case-only variant", name: "package/readme.md" },
+  ]
+  for (const { label, name } of oddNames) {
+    it(`flags the ${label} member ${JSON.stringify(name)} as unexpected with its raw quoted name`, () => {
+      const violations: string[] = evaluateTarballMembers([...allowedEntries, name], cleanContent)
+      assert.deepEqual(violations, [
+        `UNEXPECTED TARBALL MEMBER: ${JSON.stringify(name)} (not in the allowlist; add it deliberately to ALLOWED_MEMBERS if it must ship)`,
+      ])
+    })
+  }
+
+  it("does not let a trailing-space name stand in for the allowlisted member", () => {
+    const stray = "package/src/index.ts "
+    const entries = [...allowedEntries.filter((entry) => entry !== "package/src/index.ts"), stray]
+    const violations: string[] = evaluateTarballMembers(entries, cleanContent)
+    assert.deepEqual(violations, [
+      `UNEXPECTED TARBALL MEMBER: ${JSON.stringify(stray)} (not in the allowlist; add it deliberately to ALLOWED_MEMBERS if it must ship)`,
+      "MISSING REQUIRED FILE: src/index.ts",
+    ])
   })
 
   // Secret-shaped samples, one per SECRET_PATTERNS name. Every sample is
@@ -76,7 +105,7 @@ describe("evaluateTarballMembers allowlist", () => {
       const violations: string[] = evaluateTarballMembers(allowedEntries, (entry: string) =>
         entry === leaking ? `intro\n${sample}\noutro\n` : cleanContent()
       )
-      assert.deepEqual(violations, [`SECRET PATTERN (${patternName}) in tarball member: ${leaking}`])
+      assert.deepEqual(violations, [`SECRET PATTERN (${patternName}) in tarball member: ${JSON.stringify(leaking)}`])
     })
   }
 
@@ -88,8 +117,8 @@ describe("evaluateTarballMembers allowlist", () => {
       entry === hiding ? `export {}\n\u0000\n${secret}\n` : cleanContent()
     )
     assert.deepEqual(violations, [
-      `BINARY CONTENT IN ALLOWLISTED MEMBER: ${hiding}`,
-      `SECRET PATTERN (private key block) in tarball member: ${hiding}`,
+      `BINARY CONTENT IN ALLOWLISTED MEMBER: ${JSON.stringify(hiding)}`,
+      `SECRET PATTERN (private key block) in tarball member: ${JSON.stringify(hiding)}`,
     ])
   })
 })

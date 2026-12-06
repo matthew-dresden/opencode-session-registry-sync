@@ -31,8 +31,11 @@ export const SECRET_PATTERNS = [
   },
 ];
 
-// Pure decision logic. entries: tarball member paths as listed by tar (each
-// prefixed with "package/"). readMember(entry) returns the member's text.
+// Pure decision logic. entries: RAW tarball member names as listed by tar (each
+// prefixed with "package/"; never trimmed, filtered, or case-folded, so a name
+// with a trailing space, a tab, a trailing slash, or different case is simply
+// not an allowlist match). Member names in messages are JSON-quoted so odd
+// characters are visible. readMember(entry) returns the member's text.
 // Returns the list of violation strings (empty when the tarball is clean).
 export function evaluateTarballMembers(entries, readMember) {
   const violations = [];
@@ -41,7 +44,7 @@ export function evaluateTarballMembers(entries, readMember) {
   for (const entry of entries) {
     if (!allowed.has(entry)) {
       violations.push(
-        `UNEXPECTED TARBALL MEMBER: ${entry} (not in the allowlist; add it deliberately to ALLOWED_MEMBERS if it must ship)`
+        `UNEXPECTED TARBALL MEMBER: ${JSON.stringify(entry)} (not in the allowlist; add it deliberately to ALLOWED_MEMBERS if it must ship)`
       );
     }
   }
@@ -59,11 +62,11 @@ export function evaluateTarballMembers(entries, readMember) {
   for (const entry of entries) {
     const content = readMember(entry);
     if (allowed.has(entry) && content.includes("\u0000")) {
-      violations.push(`BINARY CONTENT IN ALLOWLISTED MEMBER: ${entry}`);
+      violations.push(`BINARY CONTENT IN ALLOWLISTED MEMBER: ${JSON.stringify(entry)}`);
     }
     for (const { name, re } of SECRET_PATTERNS) {
       if (re.test(content)) {
-        violations.push(`SECRET PATTERN (${name}) in tarball member: ${entry}`);
+        violations.push(`SECRET PATTERN (${name}) in tarball member: ${JSON.stringify(entry)}`);
       }
     }
   }

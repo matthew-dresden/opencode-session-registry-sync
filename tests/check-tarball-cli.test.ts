@@ -77,7 +77,7 @@ describe("check-tarball CLI executes the gate", () => {
 // Temp copy of the package: the five shipped files from the repo root. The
 // scripts block is dropped from the copied package.json so npm pack does not
 // run the repo's prepare hook (its script is not part of the copy).
-function makePackageCopy(): string {
+function makePackageCopy(mutateManifest: (manifest: Record<string, unknown>) => void = () => {}): string {
   const tempDir = makeTempDir("check-tarball-pkg-")
   for (const name of ["README.md", "LICENSE", "NOTICE", "src/index.ts"]) {
     mkdirSync(dirname(join(tempDir, name)), { recursive: true })
@@ -85,6 +85,7 @@ function makePackageCopy(): string {
   }
   const manifest = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf-8"))
   delete manifest.scripts
+  mutateManifest(manifest)
   writeFileSync(join(tempDir, "package.json"), JSON.stringify(manifest))
   return tempDir
 }
@@ -96,7 +97,7 @@ describe("check-tarball CLI fails closed on violations", () => {
     const result = runCli(cliPath, pkg)
     assert.equal(result.status, 1, result.stdout)
     assert.match(result.stderr, /tarball check FAILED/)
-    assert.match(result.stderr, /UNEXPECTED TARBALL MEMBER: package\/src\/extra\.ts/)
+    assert.match(result.stderr, /UNEXPECTED TARBALL MEMBER: "package\/src\/extra\.ts"/)
     assert.doesNotMatch(result.stdout, /tarball check: OK/)
   })
 
@@ -108,7 +109,7 @@ describe("check-tarball CLI fails closed on violations", () => {
     const result = runCli(cliPath, pkg)
     assert.equal(result.status, 1, result.stdout)
     assert.match(result.stderr, /tarball check FAILED/)
-    assert.match(result.stderr, /SECRET PATTERN \(private key block\) in tarball member: package\/src\/index\.ts/)
+    assert.match(result.stderr, /SECRET PATTERN \(private key block\) in tarball member: "package\/src\/index\.ts"/)
     assert.doesNotMatch(result.stdout, /tarball check: OK/)
   })
 })
@@ -152,4 +153,85 @@ describe("check-tarball CLI removes its temp pack dir", () => {
       assert.deepEqual(leaked, [])
     })
   }
+})
+
+// Runtime-assembled so no secret-shaped literal is committed.
+const secretLine = (): string => ["-----BEGIN ", "RSA ", "PRIVATE KEY", "-----"].join("")
+
+describe("check-tarball CLI rejects odd member names (raw, never normalized)", () => {
+  const oddMembers = [
+    { label: "trailing space", file: "src/index.ts ", quoted: '"package/src/index.ts "' },
+    { label: "case-only variant", file: "src/Readme.md", quoted: '"package/src/Readme.md"' },
+  ]
+  for (const { label, file, quoted } of oddMembers) {
+    it(`exits 1 naming the ${label} member ${quoted}, secret inside, no OK line`, () => {
+      const pkg = makePackageCopy()
+      writeFileSync(join(pkg, file), `export {}\n${secretLine()}\n`)
+      const result = runCli(cliPath, pkg)
+      assert.equal(result.status, 1, result.stdout)
+      assert.match(result.stderr, /tarball check FAILED/)
+      assert.ok(
+        result.stderr.includes(`UNEXPECTED TARBALL MEMBER: ${quoted} (`),
+        `stderr lacks the quoted raw name ${quoted}: ${result.stderr}`
+      )
+      assert.ok(
+        result.stderr.includes(`SECRET PATTERN (private key block) in tarball member: ${quoted}`),
+        `stderr lacks the secret finding for ${quoted}: ${result.stderr}`
+      )
+      assert.doesNotMatch(result.stdout, /tarball check: OK/)
+    })
+  }
+
+  // tar cannot extract these by the name it lists (it matches names as glob
+  // patterns, and escapes a tab as a literal backslash-t in its listing), so the
+  // scan must fail loudly, never skip the member. (npm cannot pack an empty
+  // directory member, and a raw tab name is pinned by the policy tests.)
+  const unextractable = [
+    { label: "glob-character", file: "src/[a].ts" },
+    { label: "tab", file: "src/in\tdex.ts" },
+  ]
+  for (const { label, file } of unextractable) {
+    it(`fails loudly when tar cannot extract the ${label} member by name`, () => {
+      const pkg = makePackageCopy()
+      writeFileSync(join(pkg, file), `export {}\n${secretLine()}\n`)
+      const result = runCli(cliPath, pkg)
+      assert.equal(result.status, 1, result.stdout)
+      assert.match(result.stderr, /FATAL: tar -xzOf/)
+      assert.match(result.stderr, /\[session-registry-sync\] remediation:/)
+      assert.doesNotMatch(result.stdout, /tarball check: OK/)
+    })
+  }
+})
+
+describe("check-tarball CLI fatal paths", () => {
+  it("npm pack failure: exit 1, FATAL line, remediation line, no OK line, pack dir removed", () => {
+    const pkg = makePackageCopy()
+    rmSync(join(pkg, "package.json"))
+    const privateTmp = makeTempDir("check-tarball-tmp-")
+    const result = runCli(cliPath, pkg, { ...process.env, TMPDIR: privateTmp })
+    assert.equal(result.status, 1, result.stdout)
+    assert.match(result.stderr, /FATAL: npm pack/)
+    assert.match(result.stderr, /\[session-registry-sync\] remediation:/)
+    assert.doesNotMatch(result.stdout, /tarball check: OK/)
+    assert.deepEqual(readdirSync(privateTmp).filter((entry) => entry.startsWith(PACK_DIR_PREFIX)), [])
+  })
+
+  it("more than one tarball in the pack dir: exit 1, exactly-one FATAL, pack dir removed", () => {
+    // A prepack hook drops a second .tgz into the CLI's private pack dir (found
+    // by prefix under the private TMPDIR), so npm pack leaves two tarballs.
+    const hook =
+      "const fs=require('fs'),os=require('os'),p=require('path');" +
+      `for(const d of fs.readdirSync(os.tmpdir()))if(d.startsWith('${PACK_DIR_PREFIX}'))` +
+      "fs.writeFileSync(p.join(os.tmpdir(),d,'extra.tgz'),'x')"
+    const pkg = makePackageCopy((manifest) => {
+      manifest.scripts = { prepack: `node -e "${hook}"` }
+    })
+    const privateTmp = makeTempDir("check-tarball-tmp-")
+    const result = runCli(cliPath, pkg, { ...process.env, TMPDIR: privateTmp })
+    assert.equal(result.status, 1, result.stdout)
+    assert.match(result.stderr, /produced 2 tarballs, expected exactly one/)
+    assert.match(result.stderr, /\[session-registry-sync\] remediation:/)
+    assert.doesNotMatch(result.stdout, /tarball check: OK/)
+    assert.deepEqual(readdirSync(privateTmp).filter((entry) => entry.startsWith(PACK_DIR_PREFIX)), [])
+  })
 })

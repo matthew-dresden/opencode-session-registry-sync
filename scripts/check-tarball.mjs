@@ -66,15 +66,42 @@ function main() {
     }
     const packed = join(workdir, produced[0]);
 
+    // Raw member names: no trim, no filtering. Splitting on "\n" yields one
+    // trailing empty element after the final newline; any other empty line is
+    // a malformed listing and fatal. Directory members (trailing "/") are kept
+    // and rejected by the policy because they are not allowlisted.
     const listing = run("tar", ["-tzf", packed]).stdout;
-    const entries = listing
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !line.endsWith("/"));
+    const entries = listing.split("\n");
+    if (entries.pop() !== "") {
+      throw new TarballCheckError(
+        `tar -tzf ${packed}`,
+        "listing does not end with a newline",
+        "inspect the tarball listing and rerun; the gate cannot trust a truncated listing"
+      );
+    }
+    if (entries.includes("")) {
+      throw new TarballCheckError(
+        `tar -tzf ${packed}`,
+        "listing contains an empty member name",
+        "inspect the tarball listing and rerun; the gate cannot trust a malformed listing"
+      );
+    }
 
-    const violations = evaluateTarballMembers(entries, (entry) =>
-      run("tar", ["-xzOf", packed, entry], { maxBuffer: 32 * 1024 * 1024 }).stdout
-    );
+    // Every member is read by its raw name (tar fails loudly when it cannot
+    // extract one, which run() turns into a fatal error); the count check
+    // proves the scan covered every listed member.
+    let scanned = 0;
+    const violations = evaluateTarballMembers(entries, (entry) => {
+      scanned += 1;
+      return run("tar", ["-xzOf", packed, entry], { maxBuffer: 32 * 1024 * 1024 }).stdout;
+    });
+    if (scanned !== entries.length) {
+      throw new TarballCheckError(
+        `tar -tzf ${packed}`,
+        `scanned ${scanned} of ${entries.length} listed members`,
+        "the content scan must cover every listed member; fix the policy module and rerun"
+      );
+    }
 
     if (violations.length > 0) {
       process.stderr.write(`tarball check FAILED with ${violations.length} violation(s):\n`);
