@@ -58,6 +58,8 @@ const MARKER = "SRS_CORRUPT_CONTENT_MARKER_7f3a"
 const LOG_FILENAME = "session-registry-sync.log"
 /** Lookup-failure budget handed to the pure-core harness (the production knob defaults to the same value). */
 const DESCRIBE_BUDGET = 3
+/** Auto-title attempt budget handed to the pure-core harness (the production knob defaults to the same value). */
+const CLAIM_BUDGET = 3
 const REGISTRY_REMEDIATION =
   "inspect or repair the file, or remove it to start from an empty registry; the plugin never overwrites a corrupt registry"
 const MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
@@ -1096,7 +1098,7 @@ describe("an unreadable registry stops the event before title claiming or sessio
         const attempts = new Map<string, number>()
         deps.autoTitle = {
           attempts,
-          maxAttempts: 3,
+          maxAttempts: CLAIM_BUDGET,
           claim: async (_id, candidate) => {
             claims += 1
             return candidate
