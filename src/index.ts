@@ -25,10 +25,13 @@
  *    is addressable by name. The claim reads the title with session.get and calls
  *    session.update only when that read returned no title, so an existing
  *    non-empty title is not overwritten by the plugin; a manual rename event
- *    is the authoritative name and is recorded in `renamedFrom`. Attempts are made on session.created and on
- *    session.updated/renamed events while the session has no name (the first
- *    attempt usually happens at creation). A failed attempt is retried on
- *    later such events within a bounded per-session budget
+ *    is the authoritative name and is recorded in `renamedFrom`. An attempt
+ *    is made on a session.created or session.updated/renamed event while the
+ *    session has no name (the first attempt usually happens at creation),
+ *    except that no attempt is made when the event or the live lookup
+ *    supplies a title, or when a new session's lookup failed and its
+ *    registration was skipped. A failed attempt is retried on later such
+ *    events within a bounded per-session budget
  *    (`autoTitle.attempts` counts failed attempts across both event kinds,
  *    whether the claim failed reading or setting the title;
  *    SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS, default 3), so for an
@@ -115,6 +118,8 @@
  * `session-describe-failed` (the host session lookup failed for a NEW
  * session whose event lacks directory or projectId, so that event's
  * registration was skipped instead of registering an entry without them; the
+ * skip applies to a session.updated / session.renamed, or a session.created
+ * without a title, for a session with no registry entry; the
  * guard covers a lookup failure only: a lookup that succeeds with an empty
  * directory or projectId, and a title-bearing session.created event, which
  * is not enriched, can still register an entry without them) and `autotitle-failed` (a session could not be auto-titled within
@@ -127,10 +132,13 @@
  * that wrote nothing, and including an event that carries directory and
  * projectId itself), when it is found named (an event arrives for
  * a session whose registry entry already has a name), and when it is
- * deleted. A title alone does not clear it: a title-only event for a failed
- * NEW session is skipped like any other; the title clears the set only
- * together with directory and projectId in the event, or an existing entry,
- * or a lookup that works. It leaves the `autotitle-failed` set when an
+ * deleted. A title alone does not clear it on a session.updated /
+ * session.renamed: a title-only event of those kinds for a failed NEW session
+ * is skipped like any other; the title clears the set only together with
+ * directory and projectId in the event, an existing entry, or a lookup that
+ * works. A session.created that carries a title is not enriched: it registers
+ * the session as received (possibly without directory and projectId) and the
+ * session leaves the set. It leaves the `autotitle-failed` set when an
  * event leaves it with a title and is processed without error (a manual
  * rename, or a title from the live lookup), when it is found named, and when
  * it is deleted (an exhausted session is not auto-titled again until its
@@ -147,7 +155,8 @@
  * first 200 chars of the title, then escaped, so the logged value can be
  * longer than 200 chars. Other log lines are outside this scope: the
  * `event:<action>` lines carry the session id as received, and the inbox
- * lines handle request ids and file names under their own rules. The
+ * lines (request ids, file names and, in inbox:processing, the target
+ * session id as received) follow their own rules. The
  * `sync:fail` line of a skipped registration is logged once per session
  * while it stays in the `session-describe-failed` set (it is logged again if
  * the session left the set and later fails anew). There are TWO independent
@@ -161,10 +170,13 @@
  * the claim path stops at its own cap). For an allowlisted id, once the
  * lookup count reaches the cap the host is no longer asked for the lookup
  * (`describe:exhausted`, with the number of suppressed repeats), the session
- * stays unregistered and keeps its set membership until an event carrying
- * its own directory and projectId registers it, an entry for it appears, it
- * is found named, it is deleted, or the opencode session restarts (the
- * counts are process memory, so a restart resets the budget). The lookup
+ * stays unregistered (an update, rename or untitled create event that lacks
+ * directory or projectId is skipped without a host call while it has no
+ * entry) and keeps its set membership until an event carrying its own
+ * directory and projectId, or a session.created carrying a title, registers
+ * it as received, an entry for it appears, it is found named, it is
+ * deleted, or the opencode session restarts (the counts are process memory,
+ * so a restart resets the budget). The lookup
  * count is reset when a lookup succeeds, when the session is found named,
  * when an event leaves it with a title and is processed without error, and
  * when it is deleted; `describe:exhausted` is therefore logged again only
