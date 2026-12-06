@@ -15,15 +15,22 @@
  *   event proceeds with its own fields, so a title-bearing update is not
  *   dropped because the lookup failed. For an id outside the allowlist there
  *   is no count and no streak: every lookup failure is logged and the host is
- *   asked on every event. The skipped registration is logged once per session
+ *   asked on every event that needs the lookup. The skipped registration is logged once per session
  *   while it stays in the `session-describe-failed` set (and again if it left
  *   the set and failed anew); failed lookups are counted per session and the
  *   lookup no longer asks the host once the count reaches the cap
  *   (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS; `describe:exhausted`, again
- *   only after the lookup count was reset or removed). The operator-facing
- *   wording (asked again only until the cap is spent, then this plugin
- *   registers the session only from an event carrying directory and project
- *   id, a restart resets the budget) is pinned verbatim.
+ *   only after the lookup count was reset or removed). The skip applies to a
+ *   session.updated / session.renamed, or a session.created WITHOUT a title,
+ *   for a session that has no registry entry and whose event lacks directory
+ *   or projectId. A session.created that carries a title is not enriched: it
+ *   registers as received (possibly without directory and projectId), also
+ *   for a member of the `session-describe-failed` set whose lookup budget is
+ *   spent (pinned in "hollow-registration guard scope"). The operator-facing
+ *   wording (asked again only until the cap is spent, then the skip above
+ *   without asking the host, while an event carrying directory and project id,
+ *   or a create event carrying a title, still registers the session as
+ *   received; a restart resets the budget) is pinned verbatim.
  * - There are TWO independent per-session counters, each capped at
  *   SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS: the auto-title attempt
  *   counter and the lookup failure count. The claim itself calls session.get,
@@ -37,9 +44,14 @@
  *   projectId itself, a lookup that works, or an entry registered by another
  *   writer), when it is found named (an event arrives for a session whose
  *   entry already has a name), and when it is deleted. A title alone does not
- *   clear it (pinned: a title-only event for a failed NEW session is skipped);
- *   it clears the set only together with directory and projectId in the event,
- *   or an existing entry. The condition clears only when the set is empty. The
+ *   clear it on a session.updated / session.renamed (pinned: a title-only
+ *   event of those kinds for a failed NEW session is skipped); those clear the
+ *   set only together with directory and projectId in the event, an existing
+ *   entry, or a working lookup. A title-only session.created is the exception:
+ *   it is not enriched, so it registers the session as received (without
+ *   directory and projectId) and the session leaves the set (pinned, with the
+ *   lookup budget spent or not). The condition clears only when the set is
+ *   empty. The
  *   lookup count is reset when a lookup succeeds, when the session is found
  *   named, when an event leaves it with a title and is processed without
  *   error, and when it is deleted; after a reset a new streak logs
@@ -47,8 +59,12 @@
  * - Auto-title is a bounded per-session budget
  *   (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS): attempts are made on
  *   session.created AND session.updated/renamed events while the session has
- *   no name, failed claims (a failed read or a failed set of the title) are
- *   counted across both and retried until the budget is spent, and the
+ *   no name, except that no attempt is made when the event or the live lookup
+ *   supplies a title, or when a new session's lookup failed and its
+ *   registration was skipped (pinned: "a complete titled event never calls
+ *   the claim or the lookup", the live-lookup title tests, and the skipped
+ *   registration making no claim in "same when auto-title fails..."). Failed
+ *   claims (a failed read or a failed set of the title) are counted across both and retried until the budget is spent, and the
  *   spending attempt logs `autotitle:exhausted` and adds the session to the
  *   `autotitle-failed` set. Once the budget is spent no claim is made until
  *   the counter is removed; a session leaves the `autotitle-failed` set (and
@@ -68,9 +84,10 @@
  *   characters of the title, then escaped, so the logged value can be longer
  *   than 200 characters (pinned). Other log lines are outside this scope: the
  *   `event:<action>` lines carry the session id as received (pinned below),
- *   and the inbox lines handle request ids and file names under their own
- *   rules (see inbox-failures.test.ts). Session ids outside the allowlist get
- *   no counters or sets.
+ *   and the inbox lines (request ids, file names and, in inbox:processing, the
+ *   target session id as received) handle them under their own rules (see
+ *   inbox-failures.test.ts). Session ids outside the allowlist get no
+ *   counters or sets.
  *
  * Isolation: every test uses a fresh temp state dir
  * (SESSION_REGISTRY_SYNC_STATE_DIR, restored afterwards); stderr is captured
@@ -128,9 +145,9 @@ const EXPECTED_AUTOTITLE_DETAIL =
   "session-registry-sync: one or more sessions could not be auto-titled within the attempt budget and are unaddressable by find_session until each gets a title (a rename, or found named); restarting the opencode session resets the attempt budget so a later event retries the claim; the autotitle:exhausted log lines carry the session ids."
 /** Pinned operator-facing wording of the session lookup failure (typed error remediation and condition detail). */
 const EXPECTED_DESCRIBE_REMEDIATION =
-  "the host session lookup failed; a registration that needed it is skipped. The host is asked again on later events only until the per-session failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that this plugin registers the session only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget"
+  "the host session lookup failed; a registration that needed it is skipped. The host is asked again on later events that need the lookup only until the per-session failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that, until the opencode session restarts and resets the budget, an update, rename or untitled create event that lacks directory or project id is skipped without asking the host while the session has no registry entry, and an event that carries both, or a create event that carries a title, still registers the session as received"
 const EXPECTED_DESCRIBE_DETAIL =
-  "session-registry-sync: the host session lookup failed for one or more sessions, so their registration was skipped; the host is asked again on later events only until each session's failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that a session registers only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget; the sync:fail log lines (error SessionDescribeError) and describe:exhausted lines carry the session ids."
+  "session-registry-sync: the host session lookup failed for one or more sessions, so their registration was skipped; the host is asked again on later events that need the lookup only until each session's failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that, until the opencode session restarts and resets the budget, an update, rename or untitled create event that lacks directory or project id is skipped without asking the host while the session has no registry entry, and an event that carries both, or a create event that carries a title, still registers the session as received; the sync:fail log lines (error SessionDescribeError) and describe:exhausted lines carry the session ids."
 /** Pinned operator-facing wording of the auto-title claim failure (typed error remediation). */
 const EXPECTED_AUTOTITLE_REMEDIATION =
   "the host could not read or set the session title; the claim is retried on later created or updated events while the session has no name, until the per-session attempt budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; a session id outside the allowlist has no budget, so its claim is retried on every such event and its logged attempt number stays 1"
@@ -723,7 +740,7 @@ describe("auto-title retry budget", () => {
     assert.equal(claims, 1)
   })
 
-  test("a titled session never calls the claim or the lookup", async () => {
+  test("a complete titled event never calls the claim or the lookup", async () => {
     const h = makeHarness()
     let claims = 0
     let describes = 0
@@ -959,7 +976,7 @@ describe("hollow-registration guard scope and the title as a way out of session-
     assert.equal(logsOf(h.logs, "sync:fail").length, 1, "the skipped registration is not logged again while the session stays in the set")
   })
 
-  test("a titled event clears the set only because an entry exists, or the event carries directory and projectId, or the lookup supplies them", async () => {
+  test("a titled session.renamed for a set member clears the set when an entry exists or when the event carries directory and projectId (a title alone does not)", async () => {
     const h = makeHarness()
     failingLookup(h, DESCRIBE_BUDGET)
     await handleSessionEvent(bareRenamed("ses_entry"), h.deps)
@@ -985,6 +1002,68 @@ describe("hollow-registration guard scope and the title as a way out of session-
     )
     assert.equal(complete?.action, "created")
     assert.deepEqual(codes(h.health), [])
+  })
+
+  for (const budgetSpent of [false, true]) {
+    test(`a title-only session.created for a session-describe-failed member (lookup budget ${budgetSpent ? "spent" : "not spent"}) is not enriched: it registers as received, without directory and projectId, and leaves the set`, async () => {
+      const h = makeHarness()
+      const seed = seedRegistry({ ses_other: { name: "other", summary: "other" } })
+      const lookups = failingLookup(h, budgetSpent ? 1 : DESCRIBE_BUDGET)
+      await handleSessionEvent(bareRenamed("ses_member"), h.deps)
+      assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+      assert.equal(h.health.lookupFailureCount("ses_member"), 1)
+      assert.equal(readRegistryText(), seed, "the failed new session registered nothing")
+      if (budgetSpent) {
+        // Spent: a further title-only update is skipped without asking the host.
+        const skipped = await handleSessionEvent(renamedEvent("ses_member", "still-hollow"), h.deps)
+        assert.equal(skipped, null)
+        assert.equal(lookups.calls(), 1, "the spent budget means the host is not asked again")
+        assert.equal(readRegistryText(), seed)
+      }
+      const callsBefore = lookups.calls()
+      const failLines = logsOf(h.logs, "sync:fail").length
+
+      const outcome = await handleSessionEvent(
+        { type: "session.created", data: { sessionID: "ses_member", title: "created-with-title" } },
+        h.deps,
+      )
+
+      assert.equal(outcome?.action, "created")
+      assert.equal(outcome?.name, "created-with-title")
+      assert.equal(lookups.calls(), callsBefore, "a titled created event never reaches the lookup")
+      const entry = await entryOf("ses_member")
+      assert.equal(entry?.name, "created-with-title")
+      assert.equal(entry?.directory, "")
+      assert.equal(entry?.projectId, "")
+      assert.deepEqual(codes(h.health), [], "the session left the set, so the condition cleared")
+      assert.equal(h.health.lookupFailureCount("ses_member"), 0, "the titled event also removed the lookup count")
+      assert.equal(logsOf(h.logs, "sync:fail").length, failLines, "nothing was skipped, nothing is logged as failed")
+    })
+  }
+
+  test("with the lookup budget spent for a failed NEW session, a session.updated, a session.renamed and an untitled session.created that lack directory or projectId are all still skipped without asking the host", async () => {
+    const h = makeHarness()
+    const seed = seedRegistry({ ses_other: { name: "other", summary: "other" } })
+    const lookups = failingLookup(h, 1)
+    await handleSessionEvent(bareRenamed("ses_skip"), h.deps)
+    assert.equal(lookups.calls(), 1)
+    const events: ReadonlyArray<Record<string, unknown>> = [
+      { type: "session.updated", data: { sessionID: "ses_skip", title: "t" } },
+      { type: "session.updated", data: { sessionID: "ses_skip" } },
+      renamedEvent("ses_skip", "t"),
+      bareRenamed("ses_skip"),
+      { type: "session.created", data: { sessionID: "ses_skip" } },
+      { type: "session.created", data: { sessionID: "ses_skip", projectID: "p" } },
+    ]
+
+    for (const event of events) {
+      assert.equal(await handleSessionEvent(event, h.deps), null, JSON.stringify(event))
+    }
+
+    assert.equal(lookups.calls(), 1, "the spent budget means no further host call")
+    assert.equal(readRegistryText(), seed, "no entry was registered")
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION], "the session stays in the set")
+    assert.equal(logsOf(h.logs, "sync:fail").length, 1, "logged once per session while it stays in the set")
   })
 
   test("scope: the guard covers lookup failure only; a lookup that succeeds with empty directory and projectId still registers a partial entry", async () => {
@@ -1156,7 +1235,7 @@ describe("lookup merge and remaining lookup-failure branches", () => {
     assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
   })
 
-  test("the operator-facing wording pins the retry budget: asked again only until it is spent, then only an event with directory and project id registers, a restart resets it", async () => {
+  test("the operator-facing wording pins the retry budget: asked again only until it is spent, then the skip without a host call, a titled create or an event with directory and project id still registers as received, a restart resets it", async () => {
     const h = makeHarness()
     failingLookup(h, 1)
     await handleSessionEvent(bareRenamed("ses_words"), h.deps)
