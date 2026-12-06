@@ -6,27 +6,48 @@
  *   when registering would create a hollow entry: a NEW session (no registry
  *   entry) whose event lacks directory or projectId. In every other case
  *   (an existing entry, or an event that carries directory and projectId) the
- *   failure is logged once as `describe:lookup-failed`, no condition is
- *   raised, and the event proceeds with its own fields, so a title-bearing
- *   update is never lost. The skipped registration is logged once per session
- *   until it recovers; failed lookups are counted per session and the host is
- *   no longer asked once the count reaches the budget
- *   (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS; `describe:exhausted`).
- * - A session leaves the `session-describe-failed` set when its lookup
- *   completes, when it is registered (any successful registry write for it),
- *   when an event leaves it with a title (rename, or a title from the live
- *   lookup), when it is found named, and when it is deleted; the condition
- *   clears only when the set is empty.
+ *   first failure of a streak is logged as `describe:lookup-failed` (a streak
+ *   that began with a skipped registration logged `sync:fail` instead), no
+ *   condition is raised, and the event proceeds with its own fields, so a
+ *   title-bearing update is never lost. The skipped registration is logged
+ *   once per session while it stays in the `session-describe-failed` set (and
+ *   again if it left the set and failed anew); failed lookups are counted per
+ *   session and the host is no longer asked once the count reaches the budget
+ *   (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS; `describe:exhausted`, once
+ *   per streak). The operator-facing wording (retried only until the budget is
+ *   spent, then only an event carrying directory and project id registers the
+ *   session, a restart resets the budget) is pinned verbatim.
+ * - A session leaves the `session-describe-failed` set when an event for it is
+ *   processed without error (finishRegistration: the entry is registered or
+ *   already exists, even if nothing was written; this includes an event that
+ *   carries directory and projectId itself or a title), when it is found named
+ *   (an event arrives for a session whose entry already has a name), and when
+ *   it is deleted. The condition clears only when the set is empty. The lookup count is reset when a lookup succeeds, when the
+ *   session is found named, when an event leaves it with a title and is
+ *   processed without error, and when it is deleted; after a reset a new
+ *   streak logs `describe:lookup-failed` / `describe:exhausted` again.
  * - Auto-title is a bounded per-session budget
  *   (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS): attempts are made on
  *   session.created AND session.updated/renamed events while the session has
  *   no name, failed claims are counted across both and retried until the
  *   budget is spent, and the spending attempt logs `autotitle:exhausted` once
- *   and adds the session to the `autotitle-failed` set. Once the budget is
- *   spent no claim is made again; the condition clears when the last
- *   exhausted session is renamed with a title, found named, or deleted.
- * - Session ids outside the allowlist get no counters or sets; host titles
- *   written to a log field are escaped and capped.
+ *   per streak and adds the session to the `autotitle-failed` set. Once the
+ *   budget is spent no claim is made again until the counter is removed; a
+ *   session leaves the `autotitle-failed` set (and loses its counter) when an
+ *   event leaves it with a title and is processed without error (renamed with
+ *   a title, or titled by the live lookup), when it is found named, and when
+ *   it is deleted; the condition clears when the last exhausted session has
+ *   left. After the counter is removed a new streak logs
+ *   `autotitle:exhausted` and reports the condition again. A restart (a new
+ *   setup) resets both budgets.
+ * - The session id sanitizing is scoped to the typed errors and the sessionId
+ *   field of the autotitle:ok, autotitle:fail, autotitle:exhausted,
+ *   describe:exhausted, describe:lookup-failed and sync:fail lines (an
+ *   allowlisted token or the placeholder; exhausted lines only ever carry
+ *   allowlisted ids). The `title` field of `autotitle:ok` is escaped and
+ *   capped. Other log lines (event:*, inbox) are outside this guarantee and
+ *   are not tested here. Session ids outside the allowlist get no counters or
+ *   sets.
  *
  * Isolation: every test uses a fresh temp state dir
  * (SESSION_REGISTRY_SYNC_STATE_DIR, restored afterwards); stderr is captured
@@ -74,6 +95,14 @@ const AUTO_TITLE_ID_CHARS = 8
 /** Mirrors the production cap on a host title written to a log field. */
 const LOG_TITLE_MAX_CHARS = 200
 const SESSION_ID_PLACEHOLDER = "invalid-session-id"
+/** Pinned operator-facing wording of the auto-title exhaustion condition detail. */
+const EXPECTED_AUTOTITLE_DETAIL =
+  "session-registry-sync: one or more sessions could not be auto-titled within the attempt budget and are unaddressable by find_session until each gets a title (a rename, or found named); restarting the opencode session resets the attempt budget so a later event retries the claim; the autotitle:exhausted log lines carry the session ids."
+/** Pinned operator-facing wording of the session lookup failure (typed error remediation and condition detail). */
+const EXPECTED_DESCRIBE_REMEDIATION =
+  "the host session lookup failed; a registration that needed it is skipped. The host is asked again on later events only until the per-session failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that this plugin registers the session only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget"
+const EXPECTED_DESCRIBE_DETAIL =
+  "session-registry-sync: the host session lookup failed for one or more sessions, so their registration was skipped; the host is asked again on later events only until each session's failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that a session registers only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget; the sync:fail log lines (error SessionDescribeError) and describe:exhausted lines carry the session ids."
 /** A session id a hostile host could return: quote, newline and far beyond any sane length. */
 const HOSTILE_ID = `x"\ny${"z".repeat(500)}`
 
@@ -251,7 +280,7 @@ describe("session enrichment failure (the host lookup throws)", () => {
       assert.equal(readRegistryText(), seed, "registry bytes must be unchanged: no hollow entry")
       assert.deepEqual(Object.keys((await readRegistry()).sessions), ["ses_other"])
       const failures = logsOf(h.logs, "sync:fail")
-      assert.equal(failures.length, 1, "the skipped registration is logged once per session until it recovers")
+      assert.equal(failures.length, 1, "the skipped registration is logged once per session while it stays in the set")
       assert.equal(failures[0]?.fields.error, "SessionDescribeError")
       assert.equal(failures[0]?.fields.component, "session-registry-sync")
       assert.equal(failures[0]?.fields.sessionId, "ses_hollow")
@@ -411,7 +440,7 @@ describe("lookup failure that does not lose data (principle: never create a holl
     assert.equal(hostText(h).includes(MARKER), false)
   })
 
-  test("an untitled event for an existing entry is skipped without loss and the lookup failure is logged once per session", async () => {
+  test("an untitled event for an existing entry is skipped without loss and the lookup failure is logged once per streak", async () => {
     const h = makeHarness()
     const seed = seedRegistry({ ses_exist: { directory: "/kept/dir", projectId: "kept_proj", summary: "kept" } })
     let describes = 0
@@ -502,7 +531,7 @@ describe("typed errors sanitize host-controlled values", () => {
     assert.equal(hostText(h).includes("zzzz"), false)
   })
 
-  test("a hostile session id is capped to the placeholder in every log field and loud line", async () => {
+  test("a hostile session id is replaced by the placeholder in the sessionId field of the sync:fail and autotitle:fail lines these events log", async () => {
     const h = makeHarness()
     h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async (id) => {
       if (id === HOSTILE_ID) throw new Error(`host lookup exploded ${MARKER}`)
@@ -516,10 +545,10 @@ describe("typed errors sanitize host-controlled values", () => {
     await handleSessionEvent(untitledCreated(`${HOSTILE_ID}-b`), h.deps)
 
     assert.ok(logsOf(h.logs, "sync:fail").length >= 1)
+    // Every line these two events log (sync:fail, autotitle:fail) carries a sessionId field.
     for (const record of h.logs) {
-      if ("sessionId" in record.fields) {
-        assert.equal(record.fields.sessionId, SESSION_ID_PLACEHOLDER, `${record.event} must not carry the raw id`)
-      }
+      assert.ok("sessionId" in record.fields, `${record.event} is expected to carry a sessionId field`)
+      assert.equal(record.fields.sessionId, SESSION_ID_PLACEHOLDER, `${record.event} must not carry the raw id`)
     }
     assert.ok(logsOf(h.logs, "autotitle:fail").length >= 1)
     // An id outside the allowlist is never tracked, so it can never exhaust.
@@ -606,6 +635,7 @@ describe("auto-title retry budget", () => {
     assert.equal(h.stderr[0]?.includes("ses_dead"), false, "the condition detail must not embed a session id")
     assert.ok(h.stderr[0]?.includes("find_session"))
     assert.ok(h.stderr[0]?.includes("autotitle:exhausted"), "the detail points at the log lines carrying the ids")
+    assert.equal(h.stderr[0], `session-registry-sync: DEGRADED ${AUTOTITLE_CONDITION}: ${EXPECTED_AUTOTITLE_DETAIL}`)
     assert.equal(hostText(h).includes(MARKER), false)
     assert.equal((await entryOf("ses_dead"))?.name, undefined)
 
@@ -1047,6 +1077,25 @@ describe("lookup merge and remaining lookup-failure branches", () => {
     assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
   })
 
+  test("the operator-facing wording pins the retry budget: asked again only until it is spent, then only an event with directory and project id registers, a restart resets it", async () => {
+    const h = makeHarness()
+    failingLookup(h, 1)
+    await handleSessionEvent(bareRenamed("ses_words"), h.deps)
+
+    // The exact wording is pinned: the lookup is not retried forever, and the way out is named.
+    assert.equal(h.stderr.length, 1)
+    assert.equal(h.stderr[0], `session-registry-sync: DEGRADED ${DESCRIBE_CONDITION}: ${EXPECTED_DESCRIBE_DETAIL}`)
+    const failure = logsOf(h.logs, "sync:fail")[0]
+    assert.equal(failure?.fields.remediation, EXPECTED_DESCRIBE_REMEDIATION)
+    assert.ok(new SessionDescribeError("ses_words", new Error("x")).message.endsWith(EXPECTED_DESCRIBE_REMEDIATION))
+    const tool = createFindSessionTool(h.deps)
+    const banner = (await tool.execute({ name: "nobody" }, { sessionID: "ses_self" })).content.split("\n")[0] ?? ""
+    assert.ok(banner.endsWith(`): ${EXPECTED_DESCRIBE_DETAIL}`), "the banner carries the same detail")
+    for (const text of [h.stderr[0] ?? "", String(failure?.fields.remediation), banner]) {
+      assert.equal(text.includes("once the lookup works"), false, "the lookup is not promised forever")
+    }
+  })
+
   test("the condition detail points at the lines that carry the ids", async () => {
     const h = makeHarness()
     failingLookup(h, 1)
@@ -1205,6 +1254,182 @@ describe("titled event cleanup on the created path", () => {
 })
 
 // ---------------------------------------------------------------------------
+// Counter and set lifecycle: leaving the sets, resetting the counters, recurrence
+// ---------------------------------------------------------------------------
+
+function createdBare(sessionId: string): Record<string, unknown> {
+  return { type: "session.created", data: { sessionID: sessionId } }
+}
+
+describe("per-session bookkeeping lifecycle", () => {
+  const FOUND_NAMED_EVENTS: ReadonlyArray<{ name: string; event: (id: string) => Record<string, unknown> }> = [
+    { name: "updated", event: bareRenamed },
+    { name: "created", event: createdBare },
+  ]
+
+  for (const kind of FOUND_NAMED_EVENTS) {
+    test(`${kind.name}: a session-describe-failed session found named leaves the set, clears the condition and its counters; a new streak recurs from zero`, async () => {
+      const h = makeHarness()
+      seedRegistry({ ses_other: { name: "other", summary: "other" } })
+      const lookups = failingLookup(h, 1)
+
+      assert.equal(await handleSessionEvent(kind.event("ses_nm"), h.deps), null)
+      assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+      assert.equal(h.health.lookupFailureCount("ses_nm"), 1)
+      assert.equal(logsOf(h.logs, "sync:fail").length, 1)
+      assert.equal(logsOf(h.logs, "describe:exhausted").length, 1)
+      assert.equal(h.stderr.length, 1)
+
+      // Another writer registers the session with a name; the next event finds it named.
+      seedRegistry({
+        ses_other: { name: "other", summary: "other" },
+        ses_nm: { name: "named-elsewhere", summary: "kept" },
+      })
+      const found = await handleSessionEvent(kind.event("ses_nm"), h.deps)
+
+      assert.equal(found?.action, "skipped")
+      assert.equal(lookups.calls(), 1, "a session found named is not looked up")
+      assert.deepEqual(codes(h.health), [], "the set is empty, so the condition clears")
+      assert.equal(h.health.lookupFailureCount("ses_nm"), 0, "the lookup count is reset")
+      assert.equal((await entryOf("ses_nm"))?.name, "named-elsewhere")
+
+      // The entry disappears again: a new streak is logged and raised again, and the host is asked again.
+      seedRegistry({ ses_other: { name: "other", summary: "other" } })
+      assert.equal(await handleSessionEvent(kind.event("ses_nm"), h.deps), null)
+      assert.equal(lookups.calls(), 2, "the reset count lets the host be asked again")
+      assert.equal(logsOf(h.logs, "sync:fail").length, 2, "sync:fail is logged again for the new streak")
+      assert.equal(logsOf(h.logs, "describe:exhausted").length, 2, "describe:exhausted is logged again for the new streak")
+      assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+      assert.equal(h.stderr.length, 2, "the recurring condition is reported again")
+    })
+  }
+
+  test("a session-describe-failed session leaves the set when an event for it is processed without error even though nothing is written", async () => {
+    const h = makeHarness()
+    failingLookup(h, DESCRIBE_BUDGET)
+    assert.equal(await handleSessionEvent(bareRenamed("ses_w"), h.deps), null)
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+
+    // Another writer registers an unnamed entry; the lookup still fails, but the event no longer needs it.
+    const seed = seedRegistry({ ses_w: { summary: "kept" } })
+    const outcome = await handleSessionEvent(bareRenamed("ses_w"), h.deps)
+
+    assert.equal(outcome?.action, "skipped")
+    assert.equal(readRegistryText(), seed, "nothing was written")
+    assert.deepEqual(codes(h.health), [])
+    assert.equal(
+      logsOf(h.logs, "describe:lookup-failed").length,
+      0,
+      "a streak whose first failure skipped a registration logged sync:fail instead",
+    )
+  })
+
+  const EXHAUSTED_FOUND_NAMED_EVENTS: ReadonlyArray<{ name: string; event: (id: string) => Record<string, unknown> }> = [
+    { name: "updated", event: untitledUpdate },
+    { name: "created", event: untitledCreated },
+  ]
+
+  for (const kind of EXHAUSTED_FOUND_NAMED_EVENTS) {
+    test(`${kind.name}: an exhausted session found named leaves the autotitle-failed set and loses its counter; a new streak is exhausted and reported again`, async () => {
+      const h = makeHarness()
+      let claims = 0
+      const attempts = useClaim(h, 1, async () => {
+        claims += 1
+        throw new Error(`claim exploded ${MARKER}`)
+      })
+
+      await handleSessionEvent(untitledCreated("ses_ex"), h.deps)
+      assert.deepEqual(codes(h.health), [AUTOTITLE_CONDITION])
+      assert.equal(attempts.get("ses_ex"), 1)
+      assert.equal(logsOf(h.logs, "autotitle:exhausted").length, 1)
+      assert.equal(h.stderr.length, 1)
+
+      // Another writer names the session; the next event finds it named.
+      seedRegistry({ ses_ex: { name: "named-elsewhere", directory: DIRECTORY, projectId: "proj_test" } })
+      await handleSessionEvent(kind.event("ses_ex"), h.deps)
+
+      assert.equal(claims, 1, "no further claim for a named session")
+      assert.equal(attempts.has("ses_ex"), false, "the counter is removed")
+      assert.deepEqual(codes(h.health), [], "the set is empty, so the condition clears")
+      assert.equal((await entryOf("ses_ex"))?.name, "named-elsewhere")
+
+      // The name disappears again: the session gets a fresh budget, is exhausted again and reported again.
+      seedRegistry({ ses_ex: { directory: DIRECTORY, projectId: "proj_test" } })
+      await handleSessionEvent(kind.event("ses_ex"), h.deps)
+      assert.equal(claims, 2)
+      assert.equal(logsOf(h.logs, "autotitle:exhausted").length, 2, "autotitle:exhausted is logged again for the new streak")
+      assert.deepEqual(codes(h.health), [AUTOTITLE_CONDITION])
+      assert.equal(h.stderr.length, 2, "the recurring condition is reported again")
+    })
+  }
+
+  test("an exhausted session that receives a title from the live lookup leaves the autotitle-failed set and loses its counter", async () => {
+    const h = makeHarness()
+    let claims = 0
+    const attempts = useClaim(h, 1, async () => {
+      claims += 1
+      throw new Error(`claim exploded ${MARKER}`)
+    })
+    let liveTitle = ""
+    h.deps.describe = {
+      maxFailures: DESCRIBE_BUDGET,
+      lookup: async () => ({ title: liveTitle, directory: DIRECTORY, projectId: "proj_test" }),
+    }
+
+    await handleSessionEvent(bareRenamed("ses_lt"), h.deps)
+    assert.equal((await entryOf("ses_lt"))?.name, undefined)
+    assert.equal(attempts.get("ses_lt"), 1)
+    assert.deepEqual(codes(h.health), [AUTOTITLE_CONDITION])
+
+    liveTitle = "live-title"
+    const outcome = await handleSessionEvent(bareRenamed("ses_lt"), h.deps)
+
+    assert.equal(outcome?.action, "renamed")
+    assert.equal((await entryOf("ses_lt"))?.name, "live-title")
+    assert.equal(claims, 1, "the lookup supplied the title, so no claim was made")
+    assert.equal(attempts.has("ses_lt"), false, "the counter is removed")
+    assert.deepEqual(codes(h.health), [], "the set is empty, so the condition clears")
+  })
+
+  const LOOKUP_RESET_STEPS: ReadonlyArray<{ name: string; step: (h: Harness) => Promise<void> }> = [
+    {
+      name: "found named",
+      step: async (h) => {
+        seedRegistry({ ses_l: { name: "named-elsewhere", summary: "kept" } })
+        await handleSessionEvent(bareRenamed("ses_l"), h.deps)
+      },
+    },
+    {
+      name: "renamed with a title",
+      step: async (h) => {
+        await handleSessionEvent(renamedEvent("ses_l", "new-name"), h.deps)
+      },
+    },
+  ]
+
+  for (const reset of LOOKUP_RESET_STEPS) {
+    test(`describe:lookup-failed dedupe and the lookup count reset when the session is ${reset.name}`, async () => {
+      const h = makeHarness()
+      seedRegistry({ ses_l: { summary: "kept" } })
+      failingLookup(h, DESCRIBE_BUDGET)
+
+      await handleSessionEvent(bareRenamed("ses_l"), h.deps)
+      assert.equal(logsOf(h.logs, "describe:lookup-failed").length, 1)
+      assert.equal(h.health.lookupFailureCount("ses_l"), 1)
+
+      await reset.step(h)
+      assert.equal(h.health.lookupFailureCount("ses_l"), 0, "the lookup count is reset")
+
+      // The session is unnamed again: its next failure streak is logged once more.
+      seedRegistry({ ses_l: { summary: "kept" } })
+      await handleSessionEvent(bareRenamed("ses_l"), h.deps)
+      assert.equal(logsOf(h.logs, "describe:lookup-failed").length, 2)
+      assert.equal(h.health.lookupFailureCount("ses_l"), 1)
+    })
+  }
+})
+
+// ---------------------------------------------------------------------------
 // Knob and setup() wiring
 // ---------------------------------------------------------------------------
 
@@ -1353,6 +1578,51 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     const logText = readFileSync(join(stateDir, LOG_FILENAME), "utf8")
     assert.equal(logText.includes(MARKER), false)
     assert.equal(logText.split("\n").filter((l) => l.includes('"describe:exhausted"')).length, 1)
+  })
+
+  test("restarting resets the budgets: a new setup asks the host again for a session whose lookup budget was spent and retries a spent auto-title claim", async () => {
+    process.env[MAX_ATTEMPTS_VAR] = "1"
+    mock.method(process.stderr, "write", () => true)
+    let gets = 0
+    let updates = 0
+    const run = async (events: ReadonlyArray<Record<string, unknown>>, session: Partial<SyncPluginContext["session"]>) => {
+      const drained: { resolve?: () => void; promise?: Promise<void> } = {}
+      drained.promise = new Promise<void>((resolve) => {
+        drained.resolve = resolve
+      })
+      const dispose = await plugin.setup(parkedCtx(undefined, session, events, () => drained.resolve?.()))
+      try {
+        await awaitReady(drained.promise, "event stream drained")
+      } finally {
+        await dispose()
+      }
+    }
+    const failingGet: Partial<SyncPluginContext["session"]> = {
+      get: async () => {
+        gets += 1
+        throw new Error(`get exploded ${MARKER}`)
+      },
+      update: async () => undefined,
+    }
+    const failingUpdate: Partial<SyncPluginContext["session"]> = {
+      get: async () => ({ title: "" }),
+      update: async () => {
+        updates += 1
+        throw new Error(`update exploded ${MARKER}`)
+      },
+    }
+    const lookupEvents = Array.from({ length: 3 }, () => bareRenamed("ses_restart_get"))
+    const claimEvents = Array.from({ length: 3 }, () => untitledUpdate("ses_restart_claim"))
+
+    await run(lookupEvents, failingGet)
+    assert.equal(gets, 1, "the budget of 1 is spent within one run")
+    await run(lookupEvents, failingGet)
+    assert.equal(gets, 2, "a restart resets the lookup budget")
+
+    await run(claimEvents, failingUpdate)
+    assert.equal(updates, 1, "the budget of 1 is spent within one run")
+    await run(claimEvents, failingUpdate)
+    assert.equal(updates, 2, "a restart resets the auto-title budget")
   })
 
   test("setup claim never overwrites a title the host already has (session.update is not called)", async () => {

@@ -27,12 +27,16 @@
  *    later such events within a bounded per-session budget
  *    (`autoTitle.attempts` counts failed attempts across both event kinds;
  *    SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS, default 3), so events
- *    cannot storm the API. A counter is removed on a successful auto-title,
- *    on session deletion, when the session is found already named, and
- *    whenever an event leaves the session with a title (a manual rename or a
- *    title from the live lookup); only an exhausted session that never gets a
- *    title keeps its counter, so the budget is not re-spent, and any other
- *    counter lives until process exit. Counters, condition sets and lookup
+ *    cannot storm the API. A counter is removed on session deletion, when
+ *    the session is found already named (an event arrives for a session whose
+ *    registry entry already has a name), and whenever an event leaves the
+ *    session with a title and is processed without error (a successful
+ *    auto-title, a manual rename, or a title from the live lookup); only an
+ *    exhausted session that never gets a title keeps its counter, so the
+ *    budget is not re-spent, and any other counter lives until process exit.
+ *    `autotitle:exhausted` is therefore logged once per streak: again only
+ *    after the counter was removed and the budget is spent anew. Counters,
+ *    condition sets and lookup
  *    counts are kept only for session ids that match the allowlist (at most
  *    64 chars of [A-Za-z0-9_.-]); for any
  *    other id nothing is kept: its claim is attempted once per event, a
@@ -93,30 +97,49 @@
  * title another way). Both are per-session: SyncHealth keeps the set of
  * sessions behind each and the condition clears only when its set is empty,
  * so one session recovering never masks another. A session leaves the
- * `session-describe-failed` set when it is registered (any successful
- * registry write for it, even from an event that carries directory and
- * projectId itself), when an event leaves it with a title, when it is found
- * named, and when it is deleted; it leaves the `autotitle-failed` set when an
- * event leaves it with a title (a manual rename or a title from the live
- * lookup), when it is found named, and when it is deleted (an exhausted
- * session is never auto-titled again). Their details are generic and carry
- * no session id (the `autotitle:exhausted`, `describe:exhausted` and
- * `sync:fail` log lines do, as allowlisted tokens capped at 64 chars, else a
- * fixed placeholder). The `sync:fail` line of a skipped registration is
- * logged once per session until it is registered, renamed with a title, found
- * named, or deleted. Failed lookups are counted per session against the same
- * budget as auto-title (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS: it
- * bounds both auto-title attempts and lookup failures per session); once the
- * count reaches it the host is no longer asked for that session
- * (`describe:exhausted`, once, with the number of suppressed repeats), the
- * session stays unregistered and keeps its set membership until a complete
- * event registers it, it is found named, or it is deleted. A lookup failure
- * that does not skip a registration (the session already has an entry, or the
- * event carries directory and projectId) is logged as
- * `describe:lookup-failed` once per session until its lookup succeeds or it
- * is renamed with a title, found named, or deleted, and the event proceeds
- * with its own fields, so a title-bearing update is never lost. Host titles
- * written to a log field are escaped and capped at 200 chars. A dropped event
+ * `session-describe-failed` set when an event for it is processed without
+ * error (finishRegistration runs after the registry update, including one
+ * that wrote nothing, and including an event that carries directory and
+ * projectId itself or a title), when it is found named (an event arrives for
+ * a session whose registry entry already has a name), and when it is
+ * deleted. It leaves the `autotitle-failed` set when an event leaves it with
+ * a title and is processed without error (a manual rename, or a title from
+ * the live lookup), when it is found named, and when it is deleted (an
+ * exhausted session is never auto-titled again until its counter is
+ * removed). Their details are generic and carry no session id. The sanitized
+ * session id is scoped to exactly these places: the typed errors
+ * (SessionDescribeError and AutoTitleError: message and fields) and the
+ * `sessionId` field of the `autotitle:ok`, `autotitle:fail`,
+ * `autotitle:exhausted`, `describe:exhausted`, `describe:lookup-failed` and
+ * `sync:fail` log lines. That value is an allowlisted token (at most 64 chars
+ * of [A-Za-z0-9_.-]) or the fixed placeholder `invalid-session-id`;
+ * `autotitle:exhausted` and `describe:exhausted` are logged only for
+ * allowlisted ids (an id outside the allowlist is never tracked), so they
+ * never carry the placeholder. The `title` field of `autotitle:ok` is
+ * escaped and capped at 200 chars. Other log lines (the `event:<action>`
+ * lines and the inbox lines) carry host values as received and are outside
+ * this guarantee. The `sync:fail` line of a skipped registration is logged
+ * once per session while it stays in the `session-describe-failed` set (it
+ * is logged again if the session left the set and later fails anew). Failed
+ * lookups are counted per session against the same budget as auto-title
+ * (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS: it bounds both auto-title
+ * attempts and lookup failures per session); once the count reaches it the
+ * host is no longer asked for that session (`describe:exhausted`, with the
+ * number of suppressed repeats), the session stays unregistered and keeps
+ * its set membership until an event carrying its own directory and
+ * projectId registers it, it is found named, it is deleted, or the opencode
+ * session restarts (the counts are process memory, so a restart resets the
+ * budget). The lookup count is reset when a lookup succeeds, when the
+ * session is found named, when an event leaves it with a title and is
+ * processed without error, and when it is deleted; `describe:exhausted` is
+ * therefore logged once per streak, and again only after a reset and a
+ * newly spent budget. A lookup failure that does not skip a registration
+ * (the session already has an entry, or the event carries directory and
+ * projectId) is logged as `describe:lookup-failed` when it is the first
+ * failure of a streak (until the lookup count is reset as above; a streak
+ * whose first failure skipped a registration logged `sync:fail` instead),
+ * and the event proceeds with its own fields, so a title-bearing update is
+ * never lost. A dropped event
  * stream is
  * resubscribed with backoff before it is declared dead. If a loud channel
  * itself fails (a throwing stderr writer or log sink handler) a last-resort
@@ -463,9 +486,10 @@ export interface DegradedCondition {
  * registration. SyncHealth additionally counts host lookup failures per
  * session (the lookup budget). The sets and counters hold session ids only,
  * and callers keep them only for allowlisted ids (see isTrackedSessionId).
- * A session leaves the condition set when it is registered, and leaves the
- * sets and the counter when an event leaves it with a title, it is found
- * named, or it is deleted; a successful lookup only resets the counter.
+ * A session leaves the `session-describe-failed` set when an event for it is
+ * processed without error, and leaves every set and the counter when an event
+ * leaves it with a title (processed without error), it is found named, or it
+ * is deleted; a successful lookup only resets the lookup count.
  */
 export class SyncHealth {
   private readonly active = new Map<DegradedCode, { since: number; detail: string }>()
@@ -558,10 +582,14 @@ function causeToken(raw: unknown): string {
 const SESSION_ID_PLACEHOLDER = "invalid-session-id"
 
 /**
- * Host-controlled session id as it may appear in typed errors, log fields and
- * loud output: the allowlisted token (at most 64 chars of `[A-Za-z0-9_.-]`)
- * or a fixed placeholder, so an id can neither be unbounded nor carry quotes,
- * control characters or anything that could forge a line.
+ * Host-controlled session id as it appears in the typed errors
+ * (SessionDescribeError, AutoTitleError) and in the `sessionId` field of the
+ * `autotitle:ok`, `autotitle:fail`, `describe:lookup-failed` and `sync:fail`
+ * log lines: the allowlisted token (at most 64 chars of `[A-Za-z0-9_.-]`) or
+ * a fixed placeholder, so an id there can neither be unbounded nor carry
+ * quotes, control characters or anything that could forge a line. (The
+ * `autotitle:exhausted` and `describe:exhausted` lines log only ids that
+ * already match the allowlist; other log lines are not covered.)
  */
 function sessionToken(raw: unknown): string {
   return typeof raw === "string" && CAUSE_TOKEN_PATTERN.test(raw) ? raw : SESSION_ID_PLACEHOLDER
@@ -772,7 +800,7 @@ export class RegistryReadError extends Error {
 }
 
 const SESSION_DESCRIBE_REMEDIATION =
-  "the host session lookup failed; a registration that needed it is skipped and the session registers once the lookup works or a later event carries its directory and project id"
+  "the host session lookup failed; a registration that needed it is skipped. The host is asked again on later events only until the per-session failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that this plugin registers the session only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget"
 
 /**
  * The host session lookup needed to complete a registration failed. Carries
@@ -1048,10 +1076,10 @@ function forgetSession(deps: SyncDeps, sessionId: string): void {
 }
 
 /**
- * Bookkeeping after an event's registry write succeeded (so the session has an
- * entry): it leaves the `session-describe-failed` set, and an event that left
- * it with a title forgets it entirely (attempt counter, lookup failures and
- * every set).
+ * Bookkeeping after an event's registry update completed without error (the
+ * session has an entry; the update may have written nothing): it leaves the
+ * `session-describe-failed` set, and an event that left it with a title
+ * forgets it entirely (attempt counter, lookup failures and every set).
  */
 function finishRegistration(deps: SyncDeps, sessionId: string, effectiveTitle: string): void {
   deps.health.removeSubject("session-describe-failed", sessionId)
@@ -1060,22 +1088,25 @@ function finishRegistration(deps: SyncDeps, sessionId: string, effectiveTitle: s
 
 const AUTOTITLE_FAILED_DETAIL =
   `${PLUGIN_ID}: one or more sessions could not be auto-titled within the attempt budget and are ` +
-  "unaddressable by find_session until each is renamed (or found named) or the plugin restarts; " +
+  "unaddressable by find_session until each gets a title (a rename, or found named); " +
+  "restarting the opencode session resets the attempt budget so a later event retries the claim; " +
   "the autotitle:exhausted log lines carry the session ids."
 
 const SESSION_DESCRIBE_FAILED_DETAIL =
   `${PLUGIN_ID}: the host session lookup failed for one or more sessions, so their registration was skipped; ` +
-  "each registers once the lookup works or a later event carries its directory and project id; " +
+  "the host is asked again on later events only until each session's failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; " +
+  "after that a session registers only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget; " +
   "the sync:fail log lines (error SessionDescribeError) and describe:exhausted lines carry the session ids."
 
 /**
  * Auto-title an untitled session within its bounded attempt budget
  * (`autoTitle.attempts` counts failed attempts per session). A counter is
- * removed on a successful auto-title (the effective title makes the caller
- * forget the session), on deletion, when the session is found named, and
- * whenever an event leaves the session with a title (a manual rename or a
- * title from the live lookup); only an exhausted session that never gets a
- * title keeps its counter, so the budget is not re-spent. A failed claim is
+ * removed on deletion, when the session is found named, and whenever an event
+ * leaves the session with a title and is processed without error (a
+ * successful auto-title, a manual rename or a title from the live lookup: the
+ * effective title makes the caller forget the session); only an exhausted
+ * session that never gets a title keeps its counter, so the budget is not
+ * re-spent. A failed claim is
  * counted and logged and yields '' for this event so a later created or
  * updated event retries; the attempt that spends the budget logs
  * `autotitle:exhausted` once and adds the session to the `autotitle-failed`
@@ -1129,14 +1160,16 @@ const DESCRIBE_BUDGET_SPENT_CODE = "DESCRIBE_BUDGET_SPENT"
  * failure throws SessionDescribeError and the event is skipped (reported
  * through `session-describe-failed`). Otherwise the event proceeds with the
  * fields it has (an existing entry keeps its fields; an event that carries
- * directory and projectId needs nothing more) and the failure is logged once
- * per session until its lookup succeeds or it is renamed, found named, or
+ * directory and projectId needs nothing more) and the first failure of a
+ * streak is logged as `describe:lookup-failed` (a streak that began with a
+ * skipped registration logged `sync:fail` instead); the streak ends when the
+ * lookup succeeds or the session is found named, leaves with a title, or is
  * deleted. Failed lookups are counted per session; once the count reaches
  * the budget the host is no longer asked (`describe:exhausted` is logged
- * once, with the number of suppressed repeats) and the same decision is made
- * from the event's own fields. A lookup that completes resets the count (the
- * session leaves the failure set when its registration succeeds, see
- * finishRegistration). Session ids outside the allowlist get no counters or
+ * once per streak, with the number of suppressed repeats) and the same
+ * decision is made from the event's own fields. A lookup that completes
+ * resets the count (the session leaves the failure set when an event for it
+ * is processed without error, see finishRegistration). Session ids outside the allowlist get no counters or
  * sets.
  */
 async function enrichFromLiveSession(
@@ -1343,9 +1376,9 @@ export async function handleSessionEvent(
     return outcome
   } catch (err: unknown) {
     // A skipped registration (SessionDescribeError) is logged once per
-    // session until it recovers; the session id must be allowlisted to be
-    // tracked at all, otherwise every occurrence is logged and no condition
-    // is raised.
+    // session while it stays in the session-describe-failed set; the session
+    // id must be allowlisted to be tracked at all, otherwise every occurrence
+    // is logged and no condition is raised.
     const tracked = isTrackedSessionId(extracted.sessionId)
     const describeSkip = err instanceof SessionDescribeError
     const firstSkip = describeSkip && tracked && deps.health.addSubject("session-describe-failed", extracted.sessionId)
