@@ -10,10 +10,11 @@
  *   but unopenable file is logged once per consecutive errno code per file
  *   (a change of code is logged again; every line counts toward the cap).
  * - invalid-request logging (including unreadable files) is bounded per invalid
- *   streak (a cap, one suppressed line, one streak-end summary); FIFOs,
- *   symlinks, directories and oversize files are rejected without being opened
- *   or read beyond cap + 1 bytes (also when swapped in after the lstat);
- *   overlapping ticks are skipped.
+ *   streak (a cap, one suppressed line, one streak-end summary). Entries the
+ *   lstat identifies as non-regular (FIFO, symlink, directory) or oversize are
+ *   never opened; an entry swapped in after the lstat is opened (O_NONBLOCK,
+ *   O_NOFOLLOW), re-checked with fstat, and read for at most cap + 1 bytes.
+ *   Overlapping ticks are skipped.
  * - answer write failure -> `inbox:response-write-fail` once per failed answer
  *   (request id); the DEGRADED stderr line and the
  *   `inbox-response-write-failed` condition are once per transition. The answer
@@ -533,7 +534,7 @@ function causeOf(w: Watcher, file: string): unknown {
   return w.logsNamed("inbox:request-invalid").find((l) => l.fields.file === file)?.fields.causeClass
 }
 
-describe("request files are opened only when they are small regular files", () => {
+describe("only small regular files are accepted as requests", () => {
   test("a FIFO is 'not a regular file' and the tick returns instead of blocking on open", async () => {
     mkdirSync(messagesDir(), { recursive: true })
     const made = spawnSync("mkfifo", [reqPath("fifo")])
@@ -780,6 +781,7 @@ describe("a failed answer write is retried, loud, and never re-asks the target",
     assert.equal(w.stderr.length, 1, "one stderr line for the transition")
     assert.ok(w.stderr[0]?.startsWith("session-registry-sync: DEGRADED inbox-response-write-failed: "), w.stderr[0])
     assert.ok(w.stderr[0]?.includes("for request req_1 (EIO)"), w.stderr[0])
+    assert.ok(w.stderr[0]?.includes(resPath("req_1")), "the stderr line names the response file path")
     assert.deepEqual(codes(w.health), ["inbox-response-write-failed"])
     const banner = await createFindSessionTool(w.deps).execute({ name: "anything" }, { sessionID: "ses_self" })
     assert.ok(
@@ -903,7 +905,7 @@ describe("a failed answer write is retried, loud, and never re-asks the target",
 })
 
 // ---------------------------------------------------------------------------
-// Remaining pins found by the exhaustive mutation pass
+// Further pins: name escaping, defaults, wiring, partial reads
 // ---------------------------------------------------------------------------
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/
@@ -1333,7 +1335,7 @@ describe("request reads", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Iteration 5 pins
+// Stderr fallback, reply timeout, per-signature dedupe, exact request names
 // ---------------------------------------------------------------------------
 
 describe("a throwing stderr writer cannot break the tick", () => {
@@ -1446,5 +1448,23 @@ describe("only exact request names are requests", () => {
     assert.equal(w.logsNamed("inbox:request-invalid").length, 0, "no neighbour is judged as a request")
     await ticks(w, 3)
     assert.equal(answerer.prompts.length, 1)
+  })
+
+  test("the request id is the file name minus the final suffix only", async () => {
+    writeRegistry()
+    const id = "x.req.jsonb"
+    writeRequest(id, OWNED_SESSION)
+    const answerer = answeringCtx()
+    const w = startWatcher(answerer.ctx)
+    await w.tick()
+    await w.waitFor("inbox:response-written")
+    assert.deepEqual(answerer.prompts, [QUESTION_TEXT], "delivered exactly once")
+    assert.deepEqual(
+      readdirSync(messagesDir()).filter((f) => f.endsWith(".res.json")),
+      [`${id}.res.json`],
+      "the response is written under the exact id and nowhere else",
+    )
+    assert.equal(readResponse(id).requestId, id)
+    assert.equal(readResponse(id).reply, REPLY_TEXT)
   })
 })
