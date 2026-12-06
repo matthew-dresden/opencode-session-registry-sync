@@ -108,8 +108,8 @@ export function deriveAutoTitle(directory: string, sessionId: string): string {
   return `${base.length > 0 ? base : "session"}-${idShort}`
 }
 
-/** Component name stamped on every typed error this plugin raises. */
-const COMPONENT = "session-registry-sync"
+/** Plugin identity: the default export id and the component stamped on every typed error. */
+const PLUGIN_ID = "session-registry-sync"
 
 /**
  * Typed configuration failure: an operator-supplied environment value is
@@ -118,14 +118,14 @@ const COMPONENT = "session-registry-sync"
  * remediation sentence. The message always embeds all of them.
  */
 export class ConfigError extends Error {
-  readonly component = COMPONENT
+  readonly component = PLUGIN_ID
   readonly variable: string
   readonly value: string
   readonly remediation: string
 
   constructor(variable: string, value: string, remediation: string) {
     super(
-      `${COMPONENT}: invalid configuration ${variable}=${JSON.stringify(value)}. ${remediation}`,
+      `${PLUGIN_ID}: invalid configuration ${variable}=${JSON.stringify(value)}. ${remediation}`,
     )
     this.name = "ConfigError"
     this.variable = variable
@@ -1015,8 +1015,6 @@ export function startInbox(
 // ---------------------------------------------------------------------------
 // Plugin entrypoint.
 // ---------------------------------------------------------------------------
-
-const PLUGIN_ID = "session-registry-sync"
 
 async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
   const ctx = rawCtx

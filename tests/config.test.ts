@@ -64,6 +64,7 @@ function assertConfigError(fn: () => unknown, name: string, rejected: string): C
     caught = err
   }
   assert.ok(caught instanceof ConfigError, `expected ConfigError, got ${String(caught)}`)
+  assert.equal(caught.component, plugin.id)
   assert.equal(caught.component, "session-registry-sync")
   assert.equal(caught.variable, name)
   assert.equal(caught.value, rejected)
