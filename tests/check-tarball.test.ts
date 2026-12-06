@@ -15,7 +15,7 @@
 
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { ALLOWED_MEMBERS, evaluateTarballMembers } from "../scripts/tarball-policy.mjs"
+import { ALLOWED_MEMBERS, SECRET_PATTERNS, evaluateTarballMembers } from "../scripts/tarball-policy.mjs"
 
 const PREFIX = "package/"
 const allowedEntries: string[] = (ALLOWED_MEMBERS as string[]).map((name) => PREFIX + name)
@@ -52,13 +52,44 @@ describe("evaluateTarballMembers allowlist", () => {
     assert.deepEqual(violations, ["MISSING REQUIRED FILE: NOTICE"])
   })
 
-  it("still flags secret-shaped content in an allowlisted member", () => {
-    // Built at runtime from fragments so no secret-shaped literal is committed.
+  // Secret-shaped samples, one per SECRET_PATTERNS name. Every sample is
+  // assembled at runtime from fragments so no secret-shaped literal is
+  // committed. The key=value sample sits on a NON-first line to pin the
+  // multiline anchor.
+  const secretSamples: Record<string, string> = {
+    "private key block": ["-----BEGIN ", "RSA ", "PRIVATE KEY", "-----"].join(""),
+    "AWS access key id": ["AK", "IA", "ABCDEFGHIJKLMNOP"].join(""),
+    "GitHub token": ["gh", "p_", "a".repeat(36)].join(""),
+    "Slack token": ["xo", "xb-", "abcdefghij1234"].join(""),
+    "OpenAI-style key": ["s", "k-", "a".repeat(24)].join(""),
+    "key=value secret assignment": ["first = 1\n", "pass", "word", " = ", '"', "abcdefgh12", '"'].join(""),
+  }
+
+  it("has a secret sample for every exported SECRET_PATTERNS name", () => {
+    const exported = (SECRET_PATTERNS as { name: string }[]).map((pattern) => pattern.name).sort()
+    assert.deepEqual(Object.keys(secretSamples).sort(), exported)
+  })
+
+  for (const [patternName, sample] of Object.entries(secretSamples)) {
+    it(`flags ${patternName} content in an allowlisted member`, () => {
+      const leaking = "package/README.md"
+      const violations: string[] = evaluateTarballMembers(allowedEntries, (entry: string) =>
+        entry === leaking ? `intro\n${sample}\noutro\n` : cleanContent()
+      )
+      assert.deepEqual(violations, [`SECRET PATTERN (${patternName}) in tarball member: ${leaking}`])
+    })
+  }
+
+  it("flags a NUL byte as binary content AND still scans the member for secrets", () => {
+    // Runtime-assembled so no secret-shaped literal is committed.
     const secret = ["-----BEGIN ", "RSA ", "PRIVATE KEY", "-----"].join("")
-    const leaking = "package/README.md"
+    const hiding = "package/src/index.ts"
     const violations: string[] = evaluateTarballMembers(allowedEntries, (entry: string) =>
-      entry === leaking ? `intro\n${secret}\n` : cleanContent()
+      entry === hiding ? `export {}\n\u0000\n${secret}\n` : cleanContent()
     )
-    assert.deepEqual(violations, [`SECRET PATTERN (private key block) in tarball member: ${leaking}`])
+    assert.deepEqual(violations, [
+      `BINARY CONTENT IN ALLOWLISTED MEMBER: ${hiding}`,
+      `SECRET PATTERN (private key block) in tarball member: ${hiding}`,
+    ])
   })
 })

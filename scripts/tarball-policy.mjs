@@ -8,13 +8,16 @@
 //   tests/, scripts/, dotfiles, extra *.md, lockfiles: all rejected until
 //   added to ALLOWED_MEMBERS deliberately).
 //   FORBIDDEN content: private key blocks, cloud API token shapes, and
-//   key=value secret assignments in text files.
+//   key=value secret assignments, scanned in every member (no member is
+//   skipped). A NUL byte in an allowlisted member is a violation of its own
+//   (BINARY CONTENT IN ALLOWLISTED MEMBER) and never exempts the member from
+//   the scan.
 
 const TARBALL_ROOT = "package/";
 
 export const ALLOWED_MEMBERS = ["package.json", "README.md", "LICENSE", "NOTICE", "src/index.ts"];
 
-const SECRET_PATTERNS = [
+export const SECRET_PATTERNS = [
   { name: "private key block", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
   { name: "AWS access key id", re: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: "GitHub token", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/ },
@@ -50,11 +53,13 @@ export function evaluateTarballMembers(entries, readMember) {
     }
   }
 
-  // Content leak scan on text members.
+  // Content leak scan on EVERY member. Every allowlisted member is text, so a
+  // NUL byte is itself a violation (it must not hide content from the scan),
+  // and the pattern scan still runs over the full decoded string.
   for (const entry of entries) {
     const content = readMember(entry);
-    if (content.includes("\u0000")) {
-      continue; // binary member, pattern scan not meaningful
+    if (allowed.has(entry) && content.includes("\u0000")) {
+      violations.push(`BINARY CONTENT IN ALLOWLISTED MEMBER: ${entry}`);
     }
     for (const { name, re } of SECRET_PATTERNS) {
       if (re.test(content)) {
