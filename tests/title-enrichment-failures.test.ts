@@ -453,8 +453,11 @@ describe("typed errors sanitize host-controlled values", () => {
     assert.equal(err.component, "session-registry-sync")
     assert.equal(err.sessionId, "ses_x")
     assert.equal(err.cause, "Error")
-    assert.ok(err.message.includes("ses_x"))
-    assert.ok(err.message.includes(err.remediation))
+    assert.equal(
+      err.message,
+      `session-registry-sync: cannot look up session ses_x in the host (Error). ${EXPECTED_DESCRIBE_REMEDIATION}`,
+    )
+    assert.equal(err.remediation, EXPECTED_DESCRIBE_REMEDIATION)
     assert.equal(err.message.includes(MARKER), false)
     const hostile = new SessionDescribeError(HOSTILE_ID, Object.assign(new Error("x"), { name: "bad name\nline" }))
     assert.equal(hostile.cause, "unknown")
@@ -1564,6 +1567,56 @@ describe("per-session bookkeeping lifecycle", () => {
     assert.deepEqual(codes(h.health), [AUTOTITLE_CONDITION])
   })
 
+  test("the lookup budget does not draw on a spent claim budget: with both budgets at 2 and the claim counter spent, the lookup is still asked twice and exhausts exactly when its own count reaches 2", async () => {
+    const h = makeHarness()
+    seedRegistry({ ses_budget: { summary: "kept" } })
+    let lookupHealthy = true
+    let lookups = 0
+    h.deps.describe = {
+      maxFailures: 2,
+      lookup: async () => {
+        lookups += 1
+        if (!lookupHealthy) throw new Error(`host lookup exploded ${MARKER}`)
+        return { title: "", directory: "/d", projectId: "p" }
+      },
+    }
+    let claims = 0
+    const attempts = useClaim(h, 2, async () => {
+      claims += 1
+      throw new Error(`claim exploded ${MARKER}`)
+    })
+
+    // Events 1 and 2: the lookup succeeds and the claim fails twice, which spends the claim budget of 2.
+    await handleSessionEvent(bareRenamed("ses_budget"), h.deps)
+    await handleSessionEvent(bareRenamed("ses_budget"), h.deps)
+    assert.equal(lookups, 2)
+    assert.equal(claims, 2)
+    assert.equal(attempts.get("ses_budget"), 2)
+    assert.equal(h.health.lookupFailureCount("ses_budget"), 0)
+    assert.equal(logsOf(h.logs, "autotitle:exhausted").length, 1)
+
+    // Event 3: the lookup now fails; the spent claim counter must not count as a spent lookup budget.
+    lookupHealthy = false
+    await handleSessionEvent(bareRenamed("ses_budget"), h.deps)
+    assert.equal(lookups, 3, "the host is still asked for the lookup although the claim budget is spent")
+    assert.equal(h.health.lookupFailureCount("ses_budget"), 1, "one lookup failure, not two")
+    assert.equal(logsOf(h.logs, "describe:lookup-failed").length, 1)
+    assert.equal(logsOf(h.logs, "describe:exhausted").length, 0)
+    assert.equal(claims, 2, "no claim is made while the claim budget is spent")
+
+    // Event 4: the second lookup failure spends the lookup budget exactly at the lookup count reaching 2.
+    await handleSessionEvent(bareRenamed("ses_budget"), h.deps)
+    assert.equal(lookups, 4)
+    assert.equal(h.health.lookupFailureCount("ses_budget"), 2)
+    assert.equal(logsOf(h.logs, "describe:exhausted").length, 1)
+
+    // Event 5: the lookup budget is spent, so the host is no longer asked.
+    await handleSessionEvent(bareRenamed("ses_budget"), h.deps)
+    assert.equal(lookups, 4)
+    assert.equal(h.health.lookupFailureCount("ses_budget"), 2)
+    assert.equal(attempts.get("ses_budget"), 2, "the claim counter is untouched by the lookup failures")
+  })
+
   test("a session-describe-failed session leaves the set when an event for it is processed without error even though nothing is written", async () => {
     const h = makeHarness()
     failingLookup(h, DESCRIBE_BUDGET)
@@ -2042,6 +2095,39 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     assert.equal(gets, 2)
     assert.equal(updates, 0)
     assert.equal((await entryOf("ses_host"))?.name, "host-title")
+  })
+
+  test("setup claim treats a whitespace-only host title as untitled: session.update is called once and the entry gets the derived title", async () => {
+    const drained = deferred()
+    let gets = 0
+    const updates: Array<{ sessionID: string; title: string }> = []
+    const ctx = parkedCtx(
+      undefined,
+      {
+        get: async () => {
+          gets += 1
+          return { title: "   " }
+        },
+        update: async (input: { sessionID: string; title: string }) => {
+          updates.push(input)
+          return undefined
+        },
+      },
+      [untitledCreated("ses_blank")],
+      drained.resolve,
+    )
+
+    const dispose = await plugin.setup(ctx)
+    try {
+      await awaitReady(drained.promise, "event stream drained")
+    } finally {
+      await dispose()
+    }
+
+    const derived = deriveAutoTitle(DIRECTORY, "ses_blank")
+    assert.equal(gets, 2, "the registration lookup and the claim each read the session")
+    assert.deepEqual(updates, [{ sessionID: "ses_blank", title: derived }])
+    assert.equal((await entryOf("ses_blank"))?.name, derived)
   })
 
   test("a host without session.get/update keeps the single autotitle:unavailable log", async () => {
