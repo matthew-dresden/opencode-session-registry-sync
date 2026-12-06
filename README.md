@@ -276,6 +276,9 @@ CI jobs (`.github/workflows/ci.yml`, on pull_request):
 | hygiene | `npm run hygiene` (secret + lint-class scan over the tree) |
 | version-immutability | `npm run check:version` (release-bot PRs exempt) |
 
+The `actionlint` job (`.github/workflows/actionlint.yml`) lints every workflow
+on every pull request; it has no npm target. See "Repository controls".
+
 Release flow:
 
 1. Push to `main` triggers `.github/workflows/main-validation.yml`: the
@@ -325,8 +328,18 @@ Security gates:
 | `.github/workflows/main-validation.yml` | Push-to-main validation + release PR |
 | `.github/workflows/tag-release.yml` | Tag `v*` on release commits + GitHub Release |
 | `.github/workflows/security.yml` | gitleaks 8.30.1 full-history scan (checksum-verified) |
+| `.github/workflows/actionlint.yml` | actionlint 1.7.12 over all workflows on every PR (digest-verified download) |
+| `.github/CODEOWNERS` | Owner routing for the guarded paths (see Repository controls) |
+| `.github/PULL_REQUEST_TEMPLATE.md` | PR template with the verdict gate |
+| `tests/repo-controls.test.ts` | CODEOWNERS, PR template, README controls section, and actionlint workflow shape tests |
 | `.githooks/` | pre-commit, pre-push, scan_diff.py (local security kit) |
 | `.gitleaks.toml` | gitleaks gate config (extends defaults, flags PEM blocks) |
+
+## Repository controls
+
+- **CODEOWNERS** (`.github/CODEOWNERS`): `@matthew-dresden` owns every path (`*`) and has explicit rules for these guarded paths: `.github/`, `.gitleaks.toml`, `.githooks/`, `scripts/security/`, `scripts/`, `ci/`, `package.json`, `package-lock.json`, and `tsconfig.json`. CODEOWNERS routes review requests to the owner (GitHub does not request a review from a pull request's own author). It blocks a merge only when "Require review from Code Owners" is enabled in branch protection, a setting configured outside this repository's files. A test (`tests/repo-controls.test.ts`) fails if an explicit rule names a path that no longer exists.
+- **Pull request template** (`.github/PULL_REQUEST_TEMPLATE.md`): the verdict gate, a process policy. A PR stays draft until the code, test, doc, security, and changes-manifest judge verdicts all cover the current head. Any new commit voids prior verdicts. A merge needs a registered verdict-marker approval from an authorized actor plus green required checks, never green CI alone. The marker registry is declared by the repository owner outside this repository.
+- **Status checks the workflows report**: from `.github/workflows/ci.yml`: `pr-title`, `typecheck`, `build`, `test`, `license-check`, `tarball-check`, `hygiene`, and `version-immutability`; from `.github/workflows/security.yml`: `gitleaks`; from `.github/workflows/actionlint.yml`: `actionlint`. `actionlint` runs on every pull request (the trigger has no path filter, so it always reports). Which checks are required, and whether a verdict approval is technically enforced, is configured in the repository's branch protection settings, not by this repository's files.
 
 ## Development
 
