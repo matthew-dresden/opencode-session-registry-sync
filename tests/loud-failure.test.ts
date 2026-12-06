@@ -56,6 +56,10 @@ import {
 
 const MARKER = "SRS_CORRUPT_CONTENT_MARKER_7f3a"
 const LOG_FILENAME = "session-registry-sync.log"
+/** Lookup-failure budget handed to the pure-core harness (the production knob defaults to the same value). */
+const DESCRIBE_BUDGET = 3
+/** Auto-title attempt budget handed to the pure-core harness (the production knob defaults to the same value). */
+const CLAIM_BUDGET = 3
 const REGISTRY_REMEDIATION =
   "inspect or repair the file, or remove it to start from an empty registry; the plugin never overwrites a corrupt registry"
 const MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
@@ -1087,22 +1091,26 @@ describe("an unreadable registry stops the event before title claiming or sessio
         const { deps, stderr, health } = makeHarness()
         let claims = 0
         let describes = 0
-        deps.claimSessionTitle = async (_id, candidate) => {
-          claims += 1
-          return candidate
-        }
-        deps.describeSession = async () => {
+        deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
           describes += 1
           return { title: "from-live", directory: "/d", projectId: "p" }
+        } }
+        const attempts = new Map<string, number>()
+        deps.autoTitle = {
+          attempts,
+          maxAttempts: CLAIM_BUDGET,
+          claim: async (_id, candidate) => {
+            claims += 1
+            return candidate
+          },
         }
-        deps.titleAttempts = new Set<string>()
 
         const outcome = await handleSessionEvent(kind.event, deps)
 
         assert.equal(outcome, null)
-        assert.equal(describes, 0, "describeSession must not run against an unreadable registry")
-        assert.equal(claims, 0, "claimSessionTitle must not run against an unreadable registry")
-        assert.equal(deps.titleAttempts.size, 0)
+        assert.equal(describes, 0, "the session lookup must not run against an unreadable registry")
+        assert.equal(claims, 0, "the auto-title claim must not run against an unreadable registry")
+        assert.equal(attempts.size, 0)
         assert.deepEqual(codes(health), ["registry-unreadable"])
         assert.equal(stderr.length, 1)
       })
