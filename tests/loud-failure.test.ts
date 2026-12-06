@@ -13,17 +13,9 @@
  */
 
 import assert from "node:assert/strict"
-import {
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
-import { tmpdir } from "node:os"
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { afterEach, beforeEach, describe, mock, test } from "node:test"
+import { describe, mock, test } from "node:test"
 
 import plugin, {
   ConfigError,
@@ -36,7 +28,9 @@ import plugin, {
   getRegistryPath,
   getStateDir,
   handleSessionEvent,
-  readIntegerEnv,
+  inboxInvalidLogMax,
+  inboxMaxRequestBytes,
+  inboxOptionsFromEnv,
   readRegistry,
   runEventLoop,
   startInbox,
@@ -44,10 +38,21 @@ import plugin, {
   streamMaxRetries,
   streamRetryMs,
   superviseEventLoop,
-  type SyncDeps,
   type SyncPluginContext,
   type SyncToolDefinition,
 } from "../src/index.js"
+import {
+  aborted,
+  awaitReady,
+  captureProcessStderr,
+  codes,
+  deferred,
+  installStateDirHooks,
+  makeHarness,
+  parkedCtx,
+  type EventLike,
+  type LogRecord,
+} from "./support.js"
 
 const MARKER = "SRS_CORRUPT_CONTENT_MARKER_7f3a"
 const LOG_FILENAME = "session-registry-sync.log"
@@ -58,70 +63,15 @@ const REGISTRY_REMEDIATION =
 const MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
 const RETRY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_RETRY_MS"
 const HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
+const INVALID_LOG_MAX_VAR = "SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX"
+const MAX_REQUEST_BYTES_VAR = "SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES"
 const HEALTHY_MS_DEFAULT = 60_000
 /** Backoff far beyond any test run: it can only end through abort, never by elapsing. */
 const NEVER_ELAPSING_RETRY_MS = 60 * 60 * 1000
-/** Failure deadline for deferred readiness waits (a hang becomes a clear assertion). */
-const READY_TIMEOUT_VAR = "SESSION_REGISTRY_SYNC_TEST_READY_TIMEOUT_MS"
-const READY_TIMEOUT_DEFAULT_MS = 10_000
-
-let savedEnv: NodeJS.ProcessEnv = {}
 let stateDir = ""
-// The production backoff timer is unref'd (it must not hold the host process
-// open), so the test process needs its own handle to stay alive while a loop
-// is parked in a retry delay.
-const KEEP_ALIVE_INTERVAL_MS = 60_000
-let keepAlive: NodeJS.Timeout | undefined
-
-beforeEach(() => {
-  keepAlive = setInterval(() => {}, KEEP_ALIVE_INTERVAL_MS)
-  savedEnv = { ...process.env }
-  stateDir = mkdtempSync(join(tmpdir(), "srs-loud-"))
-  process.env.SESSION_REGISTRY_SYNC_STATE_DIR = stateDir
+installStateDirHooks("srs-loud-", (dir) => {
+  stateDir = dir
 })
-
-afterEach(() => {
-  clearInterval(keepAlive)
-  mock.restoreAll()
-  for (const key of Object.keys(process.env)) {
-    if (!(key in savedEnv)) delete process.env[key]
-  }
-  Object.assign(process.env, savedEnv)
-  rmSync(stateDir, { recursive: true, force: true })
-})
-
-interface LogRecord {
-  event: string
-  fields: Record<string, unknown>
-}
-
-interface Harness {
-  deps: SyncDeps
-  stderr: string[]
-  logs: LogRecord[]
-  health: SyncHealth
-}
-
-function makeHarness(onLog?: (record: LogRecord) => void): Harness {
-  const stderr: string[] = []
-  const logs: LogRecord[] = []
-  const health = new SyncHealth()
-  const deps: SyncDeps = {
-    daemonId: "loud-test-daemon",
-    deviceName: "loud-test-device",
-    log: (event, fields) => {
-      const record = { event, fields: fields ?? {} }
-      logs.push(record)
-      onLog?.(record)
-    },
-    heartbeat: 60 * 60 * 1000,
-    health,
-    stderr: (line) => {
-      stderr.push(line)
-    },
-  }
-  return { deps, stderr, logs, health }
-}
 
 function createdEvent(sessionId: string, title: string): Record<string, unknown> {
   return {
@@ -135,27 +85,6 @@ function createdEvent(sessionId: string, title: string): Record<string, unknown>
   }
 }
 
-function codes(health: SyncHealth): string[] {
-  return health.snapshot().map((c) => c.code)
-}
-
-/** Wait for a deferred that a hook resolves; fail clearly at the env-configured deadline. */
-async function awaitReady(ready: Promise<void>, what: string): Promise<void> {
-  const timeoutMs = readIntegerEnv(process.env, READY_TIMEOUT_VAR, {
-    defaultValue: READY_TIMEOUT_DEFAULT_MS,
-    min: 1,
-  })
-  let timer: NodeJS.Timeout | undefined
-  const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`readiness not reached: ${what}`)), timeoutMs)
-  })
-  try {
-    await Promise.race([ready, deadline])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 /** runEventLoop with a failure deadline so a regression fails with a label instead of hanging. */
 function runLoopBounded(...args: Parameters<typeof runEventLoop>): Promise<void> {
   return awaitReady(runEventLoop(...args), "event loop to finish")
@@ -164,24 +93,6 @@ function runLoopBounded(...args: Parameters<typeof runEventLoop>): Promise<void>
 /** superviseEventLoop with a failure deadline. */
 function superviseBounded(...args: Parameters<typeof superviseEventLoop>): Promise<void> {
   return awaitReady(superviseEventLoop(...args), "supervised event loop to finish")
-}
-
-/**
- * Mock process.stderr.write; collects lines starting with `prefix` and
- * resolves `firstMatch` when the first one arrives.
- */
-function captureProcessStderr(prefix: string): { lines: string[]; firstMatch: Promise<void> } {
-  const lines: string[] = []
-  const first = deferred()
-  mock.method(process.stderr, "write", (chunk: unknown) => {
-    const text = String(chunk)
-    if (text.startsWith(prefix)) {
-      lines.push(text)
-      first.resolve()
-    }
-    return true
-  })
-  return { lines, firstMatch: first.promise }
 }
 
 function validRegistryJson(): string {
@@ -406,15 +317,7 @@ describe("corrupt registry is loud", () => {
 // Row 01: event stream death
 // ---------------------------------------------------------------------------
 
-type EventLike = { type?: unknown; data?: unknown; properties?: unknown }
 type Plan = (signal: AbortSignal) => AsyncIterable<EventLike>
-
-function aborted(signal: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve) => {
-    if (signal.aborted) resolve()
-    else signal.addEventListener("abort", () => resolve(), { once: true })
-  })
-}
 
 /** Throws synchronously from subscribe(). */
 const throwOnSubscribe: Plan = () => {
@@ -456,14 +359,6 @@ function fakeEvents(plans: Plan[]): { events: SyncPluginContext["event"]; calls:
       },
     },
   }
-}
-
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve: () => void = () => {}
-  const promise = new Promise<void>((r) => {
-    resolve = r
-  })
-  return { promise, resolve }
 }
 
 const FAST = { maxRetries: 3, retryMs: 0, healthyMs: HEALTHY_MS_DEFAULT }
@@ -825,33 +720,6 @@ describe("logger failures are loud", () => {
 // Knobs and setup() wiring
 // ---------------------------------------------------------------------------
 
-function parkedCtx(captured?: { tool?: SyncToolDefinition }): SyncPluginContext {
-  return {
-    session: {
-      prompt: async () => undefined,
-      context: async () => [],
-    },
-    tool: {
-      transform: async (callback) => {
-        await callback({
-          add: (tool) => {
-            if (captured) captured.tool = tool
-          },
-        })
-        return undefined
-      },
-    },
-    event: {
-      subscribe(options) {
-        const signal = options?.signal
-        return (async function* (): AsyncGenerator<EventLike> {
-          if (signal) await aborted(signal)
-        })()
-      },
-    },
-  }
-}
-
 async function setupPlugin(
   ctx?: SyncPluginContext,
 ): Promise<{ tool: SyncToolDefinition; dispose: () => Promise<void> }> {
@@ -865,9 +733,11 @@ const KNOBS: ReadonlyArray<{ variable: string; bad: string[]; good: string[] }> 
   { variable: MAX_RETRIES_VAR, bad: ["abc", "-1", "1.5", "1e3", "NaN"], good: ["0", "3", " 7 "] },
   { variable: RETRY_MS_VAR, bad: ["abc", "-1", "1.5", "1e3", "NaN"], good: ["0", "3", " 7 "] },
   { variable: HEALTHY_MS_VAR, bad: ["abc", "0", "-1", "1.5", "1e3", "NaN"], good: ["1", "3", " 7 "] },
+  { variable: INVALID_LOG_MAX_VAR, bad: ["abc", "0", "-1", "1.5", "1e3", "NaN"], good: ["1", "3", " 7 "] },
+  { variable: MAX_REQUEST_BYTES_VAR, bad: ["abc", "0", "-1", "1.5", "1e3", "NaN"], good: ["1", "3", " 7 "] },
 ]
 
-describe("stream knobs", () => {
+describe("stream and inbox knobs", () => {
   test("defaults are 5 retries, 1000 ms backoff and a 60000 ms health window", () => {
     assert.equal(streamMaxRetries({}), 5)
     assert.equal(streamRetryMs({}), 1000)
@@ -879,6 +749,19 @@ describe("stream knobs", () => {
     assert.equal(streamRetryMs({ [RETRY_MS_VAR]: "0" }), 0)
     assert.equal(streamHealthyMs({ [HEALTHY_MS_VAR]: "1" }), 1)
     assert.throws(() => streamHealthyMs({ [HEALTHY_MS_VAR]: "0" }), ConfigError)
+  })
+
+  test("inbox knob defaults are 20 invalid log lines per streak and 1 MiB requests", () => {
+    assert.equal(inboxInvalidLogMax({}), 20)
+    assert.equal(inboxMaxRequestBytes({}), 1024 * 1024)
+  })
+
+  test("inboxOptionsFromEnv maps both knobs into the inbox options", () => {
+    assert.deepEqual(inboxOptionsFromEnv({ [INVALID_LOG_MAX_VAR]: "4", [MAX_REQUEST_BYTES_VAR]: "512" }), {
+      invalidLogMax: 4,
+      maxRequestBytes: 512,
+    })
+    assert.deepEqual(inboxOptionsFromEnv({}), { invalidLogMax: 20, maxRequestBytes: 1024 * 1024 })
   })
 
   for (const { variable, bad, good } of KNOBS) {
