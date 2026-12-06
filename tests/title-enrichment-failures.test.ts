@@ -110,6 +110,9 @@ const EXPECTED_DESCRIBE_REMEDIATION =
   "the host session lookup failed; a registration that needed it is skipped. The host is asked again on later events only until the per-session failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that this plugin registers the session only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget"
 const EXPECTED_DESCRIBE_DETAIL =
   "session-registry-sync: the host session lookup failed for one or more sessions, so their registration was skipped; the host is asked again on later events only until each session's failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that a session registers only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget; the sync:fail log lines (error SessionDescribeError) and describe:exhausted lines carry the session ids."
+/** Pinned operator-facing wording of the auto-title claim failure (typed error remediation). */
+const EXPECTED_AUTOTITLE_REMEDIATION =
+  "the host could not read or set the session title; the claim is retried on later created or updated events while the session has no name, until the per-session attempt budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; a session id outside the allowlist has no budget, so its claim is retried on every such event and its logged attempt number stays 1"
 /** A session id a hostile host could return: quote, newline and far beyond any sane length. */
 const HOSTILE_ID = `x"\ny${"z".repeat(500)}`
 
@@ -1046,6 +1049,32 @@ describe("lookup merge and remaining lookup-failure branches", () => {
     for (const text of [h.stderr[0] ?? "", String(failure?.fields.remediation), banner]) {
       assert.equal(text.includes("once the lookup works"), false, "the lookup is not promised forever")
     }
+  })
+
+  test("the auto-title claim failure wording is pinned verbatim for a tracked and an untracked id (read or set failure, budget only for allowlisted ids)", async () => {
+    const h = makeHarness()
+    const attempts = useClaim(h, 2, async () => {
+      throw new Error(`claim exploded ${MARKER}`)
+    })
+
+    // Tracked id: the budget of 2 is spent by the second failure and no third claim is made.
+    for (let i = 0; i < 3; i += 1) await handleSessionEvent(untitledUpdate("ses_tracked"), h.deps)
+    // Untracked id: no budget, every event retries the claim and logs attempt 1 of 2.
+    for (let i = 0; i < 3; i += 1) await handleSessionEvent(untitledUpdate(HOSTILE_ID), h.deps)
+
+    const failures = logsOf(h.logs, "autotitle:fail")
+    const byId = (id: string) => failures.filter((f) => f.fields.sessionId === id)
+    assert.deepEqual(byId("ses_tracked").map((f) => f.fields.attempt), [1, 2])
+    assert.deepEqual(byId(SESSION_ID_PLACEHOLDER).map((f) => f.fields.attempt), [1, 1, 1])
+    assert.equal(attempts.get("ses_tracked"), 2)
+    assert.equal(attempts.size, 1, "the untracked id has no counter")
+    for (const f of failures) {
+      assert.equal(f.fields.remediation, EXPECTED_AUTOTITLE_REMEDIATION)
+      assert.equal(f.fields.maxAttempts, 2)
+    }
+    const probe = new AutoTitleError("ses_probe", 1, 2, new Error("x"))
+    assert.equal(probe.remediation, EXPECTED_AUTOTITLE_REMEDIATION)
+    assert.ok(probe.message.endsWith(` ${EXPECTED_AUTOTITLE_REMEDIATION}`))
   })
 
   test("the condition detail points at the lines that carry the ids", async () => {
