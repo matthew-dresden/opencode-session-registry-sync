@@ -14,7 +14,16 @@
  */
 
 import assert from "node:assert/strict"
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -24,35 +33,40 @@ import { fileURLToPath } from "node:url"
 const repoRoot = fileURLToPath(new URL("..", import.meta.url))
 const OK_LINE = /^tarball check: OK \(\d+ members/
 
-let tempDir: string | undefined
+const tempDirs: string[] = []
 
 afterEach(() => {
-  if (tempDir !== undefined) {
-    rmSync(tempDir, { recursive: true, force: true })
-    tempDir = undefined
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
 
 const cliPath = join(repoRoot, "scripts", "check-tarball.mjs")
 
 function runCli(
   scriptPath: string,
-  cwd: string = repoRoot
+  cwd: string = repoRoot,
+  env: NodeJS.ProcessEnv = process.env
 ): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync(process.execPath, [scriptPath], { cwd, encoding: "utf-8" })
+  const result = spawnSync(process.execPath, [scriptPath], { cwd, env, encoding: "utf-8" })
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
 }
 
 describe("check-tarball CLI executes the gate", () => {
   it("runs through the plain path and reports OK", () => {
-    const result = runCli(join(repoRoot, "scripts", "check-tarball.mjs"))
+    const result = runCli(cliPath)
     assert.equal(result.status, 0, result.stderr)
     assert.match(result.stdout, OK_LINE)
   })
 
   it("runs through a symlinked path to the repo root and reports OK", () => {
-    tempDir = mkdtempSync(join(tmpdir(), "check-tarball-link-"))
-    const link = join(tempDir, "repo-link")
+    const link = join(makeTempDir("check-tarball-link-"), "repo-link")
     symlinkSync(repoRoot, link, "dir")
     const result = runCli(join(link, "scripts", "check-tarball.mjs"))
     assert.equal(result.status, 0, result.stderr)
@@ -64,7 +78,7 @@ describe("check-tarball CLI executes the gate", () => {
 // scripts block is dropped from the copied package.json so npm pack does not
 // run the repo's prepare hook (its script is not part of the copy).
 function makePackageCopy(): string {
-  tempDir = mkdtempSync(join(tmpdir(), "check-tarball-pkg-"))
+  const tempDir = makeTempDir("check-tarball-pkg-")
   for (const name of ["README.md", "LICENSE", "NOTICE", "src/index.ts"]) {
     mkdirSync(dirname(join(tempDir, name)), { recursive: true })
     copyFileSync(join(repoRoot, name), join(tempDir, name))
@@ -97,4 +111,45 @@ describe("check-tarball CLI fails closed on violations", () => {
     assert.match(result.stderr, /SECRET PATTERN \(private key block\) in tarball member: package\/src\/index\.ts/)
     assert.doesNotMatch(result.stdout, /tarball check: OK/)
   })
+})
+
+// The CLI makes a private pack dir under os.tmpdir() (honors TMPDIR). Pointing
+// TMPDIR at a fresh private dir makes the pack dir observable without
+// hard-coding any path: after the run it must be gone on every outcome.
+const PACK_DIR_PREFIX = "session-registry-sync-tarball-"
+
+describe("check-tarball CLI removes its temp pack dir", () => {
+  const cases: { name: string; expectedStatus: number; prepare: (pkg: string) => void }[] = [
+    { name: "success", expectedStatus: 0, prepare: () => {} },
+    {
+      name: "fatal (npm pack fails)",
+      expectedStatus: 1,
+      prepare: (pkg) => rmSync(join(pkg, "package.json")),
+    },
+    {
+      name: "unexpected-member violation",
+      expectedStatus: 1,
+      prepare: (pkg) => writeFileSync(join(pkg, "src", "extra.ts"), "export {}\n"),
+    },
+    {
+      name: "secret violation",
+      expectedStatus: 1,
+      prepare: (pkg) => {
+        // Runtime-assembled so no secret-shaped literal is committed.
+        const secret = ["-----BEGIN ", "RSA ", "PRIVATE KEY", "-----"].join("")
+        writeFileSync(join(pkg, "src", "index.ts"), `export {}\n${secret}\n`)
+      },
+    },
+  ]
+  for (const { name, expectedStatus, prepare } of cases) {
+    it(`leaves no ${PACK_DIR_PREFIX}* dir behind after a ${name} run`, () => {
+      const pkg = makePackageCopy()
+      prepare(pkg)
+      const privateTmp = makeTempDir("check-tarball-tmp-")
+      const result = runCli(cliPath, pkg, { ...process.env, TMPDIR: privateTmp })
+      assert.equal(result.status, expectedStatus, result.stderr)
+      const leaked = readdirSync(privateTmp).filter((entry) => entry.startsWith(PACK_DIR_PREFIX))
+      assert.deepEqual(leaked, [])
+    })
+  }
 })

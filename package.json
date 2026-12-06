@@ -37,7 +37,7 @@
     "clean": "rm -rf dist",
     "compile": "tsc",
     "check:type": "tsc --noEmit",
-    "check:syntax": "node --check dist/index.js && node --check scripts/check-license.mjs && node --check scripts/check-tarball.mjs",
+    "check:syntax": "node --check dist/index.js && node --check scripts/check-license.mjs && node --check scripts/check-tarball.mjs && node --check scripts/tarball-policy.mjs",
     "check:license": "node scripts/check-license.mjs",
     "check:tarball": "node scripts/check-tarball.mjs",
     "check:pr-title": "python3 -m ci.validate_pr_title",

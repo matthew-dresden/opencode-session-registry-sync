@@ -4,9 +4,12 @@
 // Packs the package (npm pack), then asserts the tarball matches the member
 // allowlist and contains no secret material. The policy (ALLOWED_MEMBERS,
 // secret patterns, evaluateTarballMembers) lives in scripts/tarball-policy.mjs;
-// this file only packs, lists, and reports. main() runs unconditionally: there
-// is deliberately no entry-point guard, so the gate cannot fail open when the
-// script is invoked through a symlinked path.
+// this file only packs, lists, and reports. Failures never call process.exit
+// inside main(): fatal conditions throw a typed error handled once at the top
+// level and violations set process.exitCode, so the temp pack dir is always
+// removed. main() runs unconditionally: there is deliberately no entry-point
+// guard, so the gate cannot fail open when the script is invoked through a
+// symlinked path.
 //
 // Usage: node scripts/check-tarball.mjs
 // Exit 0 on success; exit 1 with all violations listed on failure.
@@ -17,13 +20,30 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { evaluateTarballMembers } from "./tarball-policy.mjs";
 
+const COMPONENT = "session-registry-sync";
+
+// Typed fatal error: names the component, the failing command/input, and a
+// remediation. Thrown (never process.exit) so main()'s finally always removes
+// the temp pack dir; the single top-level handler below reports it.
+class TarballCheckError extends Error {
+  constructor(input, detail, remediation) {
+    super(`FATAL: ${input} ${detail}`);
+    this.name = "TarballCheckError";
+    this.component = COMPONENT;
+    this.input = input;
+    this.remediation = remediation;
+  }
+}
+
 function run(cmd, args, opts = {}) {
   const result = spawnSync(cmd, args, { encoding: "utf-8", ...opts });
   if (result.status !== 0) {
-    process.stderr.write(
-      `FATAL: ${cmd} ${args.join(" ")} failed (exit ${result.status})\n${result.stderr ?? ""}\n`
+    const spawnCode = result.error?.code ? `, ${result.error.code}` : "";
+    throw new TarballCheckError(
+      `${cmd} ${args.join(" ")}`,
+      `failed (exit ${result.status}${spawnCode})\n${result.stderr ?? ""}`,
+      `fix the command failure above and rerun \`node scripts/check-tarball.mjs\` from the package root`
     );
-    process.exit(1);
   }
   return result;
 }
@@ -38,10 +58,11 @@ function main() {
     // than parsing npm's human-readable stdout.
     const produced = readdirSync(workdir).filter((name) => name.endsWith(".tgz"));
     if (produced.length !== 1) {
-      process.stderr.write(
-        `FATAL: expected exactly one tarball in ${workdir}, found: ${JSON.stringify(produced)}\n`
+      throw new TarballCheckError(
+        `npm pack --pack-destination ${workdir}`,
+        `produced ${produced.length} tarballs, expected exactly one: ${JSON.stringify(produced)}`,
+        "make sure `npm pack` emits a single tarball for this package, then rerun"
       );
-      process.exit(1);
     }
     const packed = join(workdir, produced[0]);
 
@@ -60,7 +81,8 @@ function main() {
       for (const violation of violations) {
         process.stderr.write(`  - ${violation}\n`);
       }
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
 
     process.stdout.write(
@@ -71,4 +93,17 @@ function main() {
   }
 }
 
-main();
+// Single top-level handler: runs after main()'s finally, so cleanup has
+// already happened before the exit code is set. Unknown errors are not caught:
+// they surface with a stack and a non-zero exit.
+try {
+  main();
+} catch (error) {
+  if (!(error instanceof TarballCheckError)) {
+    throw error;
+  }
+  process.stderr.write(
+    `${error.message}\n[${error.component}] remediation: ${error.remediation}\n`
+  );
+  process.exitCode = 1;
+}
