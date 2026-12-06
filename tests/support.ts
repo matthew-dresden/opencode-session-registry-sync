@@ -1,7 +1,8 @@
 /**
  * Shared test helpers (not a test file: the `tests/*.test.ts` glob skips it).
  * Used by loud-failure.test.ts and inbox-failures.test.ts so the harness,
- * bounded readiness wait and temp-state-dir hooks exist exactly once.
+ * bounded readiness wait, process-stderr capture and temp-state-dir hooks
+ * exist exactly once.
  */
 
 import { mkdtempSync, rmSync } from "node:fs"

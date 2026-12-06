@@ -13,11 +13,14 @@
  *   logged again).
  * - every logged invalid-request line (including unreadable files) counts
  *   toward a per-streak cap (a cap, one suppressed line, one streak-end
- *   summary). Entries the lstat identifies as non-regular (FIFO, symlink,
- *   directory) or oversize are never opened; any other entry is opened
- *   (O_NONBLOCK, O_NOFOLLOW), re-checked with fstat, and read for at most
- *   cap + 1 bytes, so an entry swapped in or grown after the lstat is
- *   rejected there (or logged 'unreadable' when the open fails, e.g. ELOOP).
+ *   summary). Entries whose id is being asked, abandoned, waiting for a write
+ *   retry or already answered are not judged at all. Entries the lstat
+ *   identifies as non-regular (FIFO, symlink, directory) or oversize are never
+ *   opened; any other entry is opened (O_NONBLOCK, O_NOFOLLOW), re-checked
+ *   with fstat, and read for at most min(fstat size, cap) + 1 bytes, so a file
+ *   whose lstat or fstat size (or read content) exceeds the cap is 'too large'
+ *   and a non-regular entry swapped in after the lstat is rejected by the
+ *   fstat check (or logged 'unreadable' when the open fails, e.g. ELOOP).
  *   Overlapping ticks are skipped.
  * - answer write failure -> `inbox:response-write-fail` once per failed answer
  *   (request id); the DEGRADED stderr line and the
@@ -291,7 +294,7 @@ function spyRequestReads(): (id: string) => number {
   return (id) => opened.filter((p) => p === reqPath(id)).length
 }
 
-describe("invalid request files are logged once, never re-read, never content-leaking", () => {
+describe("invalid request files are logged once per signature, not re-read while unchanged, never content-leaking", () => {
   test("every invalid shape: one request-invalid log per file with the right cause class, log-only", async () => {
     writeRegistry()
     mkdirSync(messagesDir(), { recursive: true })
@@ -590,7 +593,7 @@ describe("only small regular files are accepted as requests", () => {
   })
 
   for (const handleStatLies of [true, false]) {
-    test(`a file that grows after the lstat is read for at most cap + 1 bytes and is 'too large' (fstat ${handleStatLies ? "also lies" : "is honest"})`, async () => {
+    test(`a file whose lstat size fits but whose content exceeds the cap is read for at most cap + 1 bytes and is 'too large' (fstat ${handleStatLies ? "reports exactly the cap" : "reports the real size"})`, async () => {
       const cap = 64
       mkdirSync(messagesDir(), { recursive: true })
       writeFileSync(reqPath("grow"), "x".repeat(cap * 8))
@@ -731,7 +734,7 @@ function blockResponseRenames(...ids: string[]): { blocked: Set<string>; attempt
   return state
 }
 
-describe("a failed answer write is retried, loud, and never re-asks the target", () => {
+describe("a failed answer write is retried, loud, and does not re-ask the target for the same request", () => {
   test("happy path: an owned request is answered and the response file carries the reply", async () => {
     writeRegistry()
     writeRequest("req_ok", OWNED_SESSION)
@@ -1065,7 +1068,7 @@ describe("inbox option defaults", () => {
     assert.equal(causeOf(w, "justfits.req.json"), "invalid JSON", "exactly 1 MiB is still read")
   })
 
-  test("without options: a failed answer is dropped at 5 minutes on the real clock", async () => {
+  test("without options: a failed answer is dropped at 5 minutes on the default clock (Date.now)", async () => {
     writeRegistry()
     writeRequest("req_def", OWNED_SESSION)
     blockResponseRenames("req_def")
