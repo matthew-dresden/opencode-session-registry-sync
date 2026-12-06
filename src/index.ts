@@ -922,7 +922,7 @@ export class SessionDescribeError extends Error {
 }
 
 const AUTOTITLE_REMEDIATION =
-  "the host could not set the session title; the claim is retried on later created or updated events while the session has no name, until the attempt budget is spent"
+  "the host could not read or set the session title; the claim is retried on later created or updated events while the session has no name, until the per-session attempt budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; a session id outside the allowlist has no budget, so its claim is retried on every such event and its logged attempt number stays 1"
 
 /**
  * One failed auto-title attempt. Carries the session id, the attempt number
