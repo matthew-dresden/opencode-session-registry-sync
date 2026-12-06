@@ -8,9 +8,10 @@
 /scripts/ @matthew-dresden
 
 # Security baseline, scanner configuration, and local hooks. CODEOWNERS routes
-# changes to these paths to the owner and requests the owner's review. It blocks
-# a merge only when branch protection enables "Require review from Code Owners",
-# a repository setting this file does not change.
+# review requests to the owner (GitHub does not request a review from a pull
+# request's own author). It blocks a merge only when "Require review from Code
+# Owners" is enabled in branch protection, a setting configured outside this
+# repository's files.
 /.gitleaks.toml @matthew-dresden
 /.githooks/ @matthew-dresden
 /scripts/security/ @matthew-dresden
