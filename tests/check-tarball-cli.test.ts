@@ -15,6 +15,7 @@
 
 import assert from "node:assert/strict"
 import {
+  chmodSync,
   copyFileSync,
   mkdirSync,
   mkdtempSync,
@@ -26,7 +27,7 @@ import {
 } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import { afterEach, describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
 
@@ -181,26 +182,6 @@ describe("check-tarball CLI rejects odd member names (raw, never normalized)", (
       assert.doesNotMatch(result.stdout, /tarball check: OK/)
     })
   }
-
-  // tar cannot extract these by the name it lists (it matches names as glob
-  // patterns, and escapes a tab as a literal backslash-t in its listing), so the
-  // scan must fail loudly, never skip the member. (npm cannot pack an empty
-  // directory member, and a raw tab name is pinned by the policy tests.)
-  const unextractable = [
-    { label: "glob-character", file: "src/[a].ts" },
-    { label: "tab", file: "src/in\tdex.ts" },
-  ]
-  for (const { label, file } of unextractable) {
-    it(`fails loudly when tar cannot extract the ${label} member by name`, () => {
-      const pkg = makePackageCopy()
-      writeFileSync(join(pkg, file), `export {}\n${secretLine()}\n`)
-      const result = runCli(cliPath, pkg)
-      assert.equal(result.status, 1, result.stdout)
-      assert.match(result.stderr, /FATAL: tar -xzOf/)
-      assert.match(result.stderr, /\[session-registry-sync\] remediation:/)
-      assert.doesNotMatch(result.stdout, /tarball check: OK/)
-    })
-  }
 })
 
 describe("check-tarball CLI fatal paths", () => {
@@ -234,4 +215,63 @@ describe("check-tarball CLI fatal paths", () => {
     assert.doesNotMatch(result.stdout, /tarball check: OK/)
     assert.deepEqual(readdirSync(privateTmp).filter((entry) => entry.startsWith(PACK_DIR_PREFIX)), [])
   })
+})
+
+// tar-neutral pins for the listing and extraction fatal branches. A fake `tar`
+// (a node script placed first on PATH of the child process; production code is
+// untouched) prints the listing given in FAKE_TAR_LISTING for `-tzf` and fails
+// every extraction, so the outcome is identical on bsdtar and GNU tar.
+describe("check-tarball CLI fatal paths with a fake tar on PATH", () => {
+  const FAKE_TAR = [
+    "#!/usr/bin/env node",
+    'const args = process.argv.slice(2)',
+    'if (args[0] === "-tzf") {',
+    '  process.stdout.write(process.env.FAKE_TAR_LISTING ?? "")',
+    "  process.exit(0)",
+    "}",
+    'process.stderr.write("fake tar: extraction refused\\n")',
+    "process.exit(1)",
+    "",
+  ].join("\n")
+
+  function runWithFakeTar(listing: string): { status: number | null; stdout: string; stderr: string } {
+    const fakeDir = makeTempDir("check-tarball-faketar-")
+    const fakeTar = join(fakeDir, "tar")
+    writeFileSync(fakeTar, FAKE_TAR)
+    chmodSync(fakeTar, 0o755)
+    const pkg = makePackageCopy()
+    const env = {
+      ...process.env,
+      PATH: `${fakeDir}${delimiter}${process.env.PATH}`,
+      FAKE_TAR_LISTING: listing,
+    }
+    return runCli(cliPath, pkg, env)
+  }
+
+  const cases = [
+    {
+      name: "tar cannot extract a listed member",
+      listing: "package/package.json\n",
+      message: /FATAL: tar -xzOf .* package\/package\.json failed \(exit 1\)/,
+    },
+    {
+      name: "the listing has an empty member name",
+      listing: "package/package.json\n\npackage/README.md\n",
+      message: /FATAL: tar -tzf .* listing contains an empty member name/,
+    },
+    {
+      name: "the listing does not end with a newline",
+      listing: "package/package.json",
+      message: /FATAL: tar -tzf .* listing does not end with a newline/,
+    },
+  ]
+  for (const { name, listing, message } of cases) {
+    it(`exits 1 with a FATAL diagnostic when ${name}`, () => {
+      const result = runWithFakeTar(listing)
+      assert.equal(result.status, 1, result.stdout)
+      assert.match(result.stderr, message)
+      assert.match(result.stderr, /\[session-registry-sync\] remediation:/)
+      assert.doesNotMatch(result.stdout, /tarball check: OK/)
+    })
+  }
 })
