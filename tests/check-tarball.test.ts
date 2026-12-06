@@ -1,8 +1,9 @@
 /**
- * Tarball allowlist tests for scripts/check-tarball.mjs.
+ * Tarball allowlist tests for scripts/tarball-policy.mjs.
  *
- * The pure decision function evaluateTarballMembers is imported directly (the
- * script only packs when executed as the entry point), so no npm pack runs.
+ * The pure decision function evaluateTarballMembers is imported directly from
+ * the policy module, so no npm pack runs (the CLI is covered end to end in
+ * check-tarball-cli.test.ts).
  *
  * Covered behaviors:
  *   (a) the exact allowlisted member set yields zero violations
@@ -14,7 +15,7 @@
 
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { ALLOWED_MEMBERS, evaluateTarballMembers } from "../scripts/check-tarball.mjs"
+import { ALLOWED_MEMBERS, evaluateTarballMembers } from "../scripts/tarball-policy.mjs"
 
 const PREFIX = "package/"
 const allowedEntries: string[] = (ALLOWED_MEMBERS as string[]).map((name) => PREFIX + name)
