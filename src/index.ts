@@ -86,23 +86,29 @@
  * on the next successful response write while no other write is pending; a
  * drop does not clear it).
  *
- * Inbox request files are read only when they are small regular files: the
- * entry is lstat'ed first and a FIFO, socket, device, directory or symlink
- * is invalid ('not a regular file') and never opened; a file over
- * SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES is invalid ('too large');
- * otherwise it is opened (non-blocking, no symlink following), re-checked
- * with fstat, and at most cap + 1 bytes are read. A request file that is
- * invalid (torn, not a JSON object, missing toSessionId or question, not a
- * regular file, too large) is deliberately log-only: `inbox:request-invalid`
- * once per file signature (size + mtime), no content, no stderr, no
- * condition, no response file; the messages dir is shared by every session
- * on the host, so the writer of the file owns the fix. Such a file is
- * skipped unread while its signature is unchanged. An unreadable file
- * (an error opening it other than ENOENT) is retried every tick and logged as
- * `inbox:request-invalid` (cause `unreadable`) once per consecutive errno
- * code per file (a change of errno code, or a different judgement of the
- * file, is logged again); every logged line counts toward the same
- * per-streak cap, and the file keeps the streak open. The log is bounded: at most SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX
+ * Inbox request files: every `*.req.json` entry is lstat'ed first. An entry
+ * the lstat identifies as not a regular file (FIFO, socket, device,
+ * directory, symlink) or as larger than
+ * SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES is invalid ('not a regular
+ * file' / 'too large') and is never opened. Any other entry is opened with
+ * O_NONBLOCK|O_NOFOLLOW (so an entry swapped in or grown after the lstat can
+ * neither block the open nor be followed through a symlink), re-checked with
+ * fstat, and read for at most cap + 1 bytes; it is then rejected as 'not a
+ * regular file' or 'too large' if the lstat was out of date, or judged as a
+ * request. A request file that is invalid (torn, not a JSON object, missing
+ * toSessionId or question, not a regular file, too large) is deliberately
+ * log-only: `inbox:request-invalid` once per file signature (the lstat's size
+ * + mtime), no content, no stderr, no condition, no response file; the
+ * messages dir is shared by every session on the host, so the writer of the
+ * file owns the fix. Such a file is skipped unread while its signature is
+ * unchanged. A file is 'unreadable' when lstat, open, fstat, read or close
+ * fails with an error other than ENOENT (for example EACCES, or ELOOP when a
+ * symlink was raced in): it is retried every tick (no signature is stored)
+ * and logged as `inbox:request-invalid` (cause `unreadable`) once per
+ * consecutive errno code per file (a change of errno code, or a different
+ * judgement of the file, is logged again). Every logged line counts toward
+ * the same per-streak cap, and the file keeps the streak open. The log is
+ * bounded: at most SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX
  * `inbox:request-invalid` lines per watcher per invalid streak (a streak
  * lasts while at least one invalid file is tracked); the first overflow logs
  * one `inbox:request-invalid-suppressed` line, and when the streak ends one
@@ -192,7 +198,8 @@ const DEFAULT_INBOX_INVALID_LOG_MAX = 20
 
 /**
  * Largest request file (bytes) the inbox will read; bigger files are invalid
- * ('too large') and never read whole. Override with
+ * ('too large'): the lstat rejects a larger file unopened, and any file is
+ * read for at most this value plus one byte. Override with
  * SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES (integer >= 1; an invalid
  * value fails plugin startup with a ConfigError).
  */
@@ -1487,8 +1494,9 @@ export function startInbox(
   /** Requests whose answer was dropped at the deadline; not re-asked while the request file remains. */
   const abandoned = new Set<string>()
   /**
-   * Invalid request files, file name -> judgement key: `sig:<size>:<mtimeMs>`
-   * (unchanged signature = skip the re-read) or `unreadable:<errno>`. Pruned
+   * Invalid request files, file name -> the key of the last judgement:
+   * `sig:<size>:<mtimeMs>` of the lstat (unchanged signature = skip the
+   * re-read) or `unreadable:<errno>` (no signature; retried each tick). Pruned
    * when the file leaves the directory listing, so memory stays bounded.
    */
   const invalidRequests = new Map<string, string>()
@@ -1592,8 +1600,8 @@ export function startInbox(
   }
 
   /**
-   * Track an invalid request file and log it once per distinct judgement key
-   * (log-only; the writer owns the fix). At most `invalidLogMax` lines per
+   * Track an invalid request file and log it once per change of its judgement
+   * key (only the last key per file is kept; log-only, the writer owns the fix). At most `invalidLogMax` lines per
    * streak: the first overflow logs one `inbox:request-invalid-suppressed`
    * line and the rest are only counted for the streak-end summary. The
    * tracking entry is always set, so the unchanged-signature skip keeps working.
@@ -1618,8 +1626,9 @@ export function startInbox(
   }
 
   /**
-   * A present request file that cannot be read: ENOENT means it vanished and
-   * the entry is dropped; anything else is logged as `inbox:request-invalid`
+   * Routes an error from lstat, open, fstat, read or close of a present
+   * request file: ENOENT means it vanished and the entry is dropped; any other
+   * error makes the file `unreadable` and is logged as `inbox:request-invalid`
    * (cause `unreadable`) once per consecutive errno code per file (a change
    * of code, or a different judgement of the file, is logged again), every
    * logged line counts toward the per-streak log cap, and the file keeps the
@@ -1640,11 +1649,12 @@ export function startInbox(
 
   /**
    * Read at most `maxRequestBytes + 1` bytes through an opened handle. The
-   * entry may have been swapped after the lstat, so the open is
+   * entry may have been swapped in or grown after the lstat, so the open is
    * O_NONBLOCK|O_NOFOLLOW (a FIFO cannot block it, a symlink is not followed)
    * and the handle is re-checked with fstat. There is no separate fstat size
    * check: the read buffer holds at most `maxRequestBytes + 1` bytes, so any
-   * larger file is detected by the read itself.
+   * larger file is detected by the read itself. An error from open, fstat,
+   * read or close propagates to readRequest, which treats it as `unreadable`.
    */
   const readBounded = async (path: string): Promise<{ raw: string } | { causeClass: InvalidRequestCause }> => {
     const handle = await fs.open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
@@ -1667,9 +1677,12 @@ export function startInbox(
 
   /**
    * Judge one request file; returns the request only when it is valid. The
-   * lstat comes first and nothing that is not a small regular file is ever
-   * opened. An invalid file with an unchanged signature is skipped unread
-   * (stat taken before the read, so a concurrent rewrite is re-judged next tick).
+   * lstat comes first: an entry it identifies as non-regular or over the cap
+   * is never opened. Any other entry is opened by readBounded, which re-checks
+   * it (an entry swapped in or grown after the lstat is rejected there). An
+   * invalid file with an unchanged lstat signature is skipped unread (stat
+   * taken before the read, so a concurrent rewrite is re-judged next tick);
+   * every non-ENOENT error from the calls above makes the file `unreadable`.
    */
   const readRequest = async (file: string): Promise<FileRequest | undefined> => {
     const path = join(messagesDir, file)

@@ -5,15 +5,19 @@
  * - readdir failure other than ENOENT -> `inbox:readdir-fail` once per streak
  *   plus the `inbox-unreadable` health condition (stderr line + banner).
  * - torn / invalid request file -> `inbox:request-invalid` once per file
- *   signature, log-only (no stderr, no condition, no response file), never
- *   re-read while unchanged, never any file content in the output. A present
- *   but unopenable file is logged once per consecutive errno code per file
- *   (a change of code is logged again; every line counts toward the cap).
- * - invalid-request logging (including unreadable files) is bounded per invalid
- *   streak (a cap, one suppressed line, one streak-end summary). Entries the
- *   lstat identifies as non-regular (FIFO, symlink, directory) or oversize are
- *   never opened; an entry swapped in after the lstat is opened (O_NONBLOCK,
- *   O_NOFOLLOW), re-checked with fstat, and read for at most cap + 1 bytes.
+ *   signature (the lstat's size + mtime), log-only (no stderr, no condition,
+ *   no response file), never re-read while unchanged, never any file content
+ *   in the output. A file is 'unreadable' when lstat, open, fstat, read or
+ *   close fails with an error other than ENOENT; it is retried every tick and
+ *   logged once per consecutive errno code per file (a change of code is
+ *   logged again).
+ * - every logged invalid-request line (including unreadable files) counts
+ *   toward a per-streak cap (a cap, one suppressed line, one streak-end
+ *   summary). Entries the lstat identifies as non-regular (FIFO, symlink,
+ *   directory) or oversize are never opened; any other entry is opened
+ *   (O_NONBLOCK, O_NOFOLLOW), re-checked with fstat, and read for at most
+ *   cap + 1 bytes, so an entry swapped in or grown after the lstat is
+ *   rejected there (or logged 'unreadable' when the open fails, e.g. ELOOP).
  *   Overlapping ticks are skipped.
  * - answer write failure -> `inbox:response-write-fail` once per failed answer
  *   (request id); the DEGRADED stderr line and the
@@ -383,7 +387,7 @@ describe("invalid request files are logged once, never re-read, never content-le
     assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "pruned entry: the same-named file is judged afresh")
   })
 
-  test("a present request file that cannot be opened logs once per consecutive errno code, log-only", async () => {
+  test("a request file whose open fails with an error other than ENOENT is unreadable: logged once per consecutive errno code, log-only", async () => {
     mkdirSync(messagesDir(), { recursive: true })
     writeFileSync(reqPath("locked"), JSON.stringify({ toSessionId: OWNED_SESSION, question: QUESTION_TEXT }))
     const original = fsPromises.open.bind(fsPromises)
@@ -535,7 +539,7 @@ function causeOf(w: Watcher, file: string): unknown {
 }
 
 describe("only small regular files are accepted as requests", () => {
-  test("a FIFO is 'not a regular file' and the tick returns instead of blocking on open", async () => {
+  test("a FIFO entry is 'not a regular file' (the lstat sees it, so it is never opened) and the tick returns", async () => {
     mkdirSync(messagesDir(), { recursive: true })
     const made = spawnSync("mkfifo", [reqPath("fifo")])
     assert.equal(made.status, 0, "mkfifo must succeed")
@@ -545,7 +549,7 @@ describe("only small regular files are accepted as requests", () => {
     assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "logged once")
   })
 
-  test("a symlink (even to a valid request), a directory and a non-file are 'not a regular file' and never opened", async () => {
+  test("an entry the lstat sees as a symlink (even to a valid request) or a directory is 'not a regular file' and never opened", async () => {
     writeRegistry()
     writeRequest("real", FOREIGN_SESSION)
     symlinkSync(reqPath("real"), reqPath("link"))
@@ -561,7 +565,7 @@ describe("only small regular files are accepted as requests", () => {
     assert.deepEqual(answerer.prompts, [])
   })
 
-  test("an oversize file is 'too large' without being opened or read", async () => {
+  test("a file the lstat sees as oversize is 'too large' without being opened or read", async () => {
     const cap = 64
     mkdirSync(messagesDir(), { recursive: true })
     writeFileSync(reqPath("big"), JSON.stringify({ toSessionId: OWNED_SESSION, question: "x".repeat(cap * 4) }))
