@@ -99,9 +99,10 @@
  * on the host, so the writer of the file owns the fix. Such a file is
  * skipped unread while its signature is unchanged. An unreadable file
  * (an error opening it other than ENOENT) is retried every tick and logged as
- * `inbox:request-invalid` (cause `unreadable`) once per file per errno code;
- * it counts toward the same per-streak cap and keeps the streak open. The
- * log is bounded: at most SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX
+ * `inbox:request-invalid` (cause `unreadable`) once per consecutive errno
+ * code per file (a change of errno code, or a different judgement of the
+ * file, is logged again); every logged line counts toward the same
+ * per-streak cap, and the file keeps the streak open. The log is bounded: at most SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX
  * `inbox:request-invalid` lines per watcher per invalid streak (a streak
  * lasts while at least one invalid file is tracked); the first overflow logs
  * one `inbox:request-invalid-suppressed` line, and when the streak ends one
@@ -1619,8 +1620,10 @@ export function startInbox(
   /**
    * A present request file that cannot be read: ENOENT means it vanished and
    * the entry is dropped; anything else is logged as `inbox:request-invalid`
-   * (cause `unreadable`) once per file per errno code, counts toward the
-   * per-streak log cap, and keeps the invalid streak open.
+   * (cause `unreadable`) once per consecutive errno code per file (a change
+   * of code, or a different judgement of the file, is logged again), every
+   * logged line counts toward the per-streak log cap, and the file keeps the
+   * invalid streak open.
    */
   const unreadableRequest = (file: string, err: unknown): undefined => {
     if ((err as { code?: unknown } | null)?.code === "ENOENT") {

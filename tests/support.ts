@@ -152,3 +152,21 @@ export function parkedCtx(captured?: { tool?: SyncToolDefinition }): SyncPluginC
     },
   }
 }
+
+/**
+ * Mock process.stderr.write; collects lines starting with `prefix` and
+ * resolves `firstMatch` when the first one arrives.
+ */
+export function captureProcessStderr(prefix: string): { lines: string[]; firstMatch: Promise<void> } {
+  const lines: string[] = []
+  const first = deferred()
+  mock.method(process.stderr, "write", (chunk: unknown) => {
+    const text = String(chunk)
+    if (text.startsWith(prefix)) {
+      lines.push(text)
+      first.resolve()
+    }
+    return true
+  })
+  return { lines, firstMatch: first.promise }
+}

@@ -144,9 +144,12 @@ skipped unread while their signature is unchanged; a rewrite is judged again,
 and the bookkeeping entry is dropped when the file leaves the directory. A
 file that is present but cannot be opened (an error other than ENOENT) is
 different: it is retried every tick and logged as `inbox:request-invalid`
-once per file per errno code (`causeClass` `unreadable`, with the `code`). It
-counts toward the per-streak log cap below and keeps the invalid streak open
-until the file is removed or becomes a valid request. Request files are opened
+once per consecutive errno code per file (`causeClass` `unreadable`, with the
+`code`): a change of errno code, or a different judgement of the file, is
+logged again, so a file that flaps EACCES, EMFILE, EACCES is logged three
+times. Every logged line counts toward the per-streak log cap below, and the
+file keeps the invalid streak open until it is removed or becomes a valid
+request. Request files are opened
 non-blocking without following symlinks, re-checked with `fstat`, and read for
 at most the size cap plus one byte.
 
@@ -214,7 +217,7 @@ Security gates:
 |---|---|
 | `src/index.ts` | The plugin (single-source: all plugin logic lives in this one file) |
 | `tests/registry-sync.test.ts` | Registration and rename-trail behavior tests |
-| `tests/loud-failure.test.ts` | Loud-failure tests: corrupt/unreadable registry, event-stream death and recovery, log-sink failure, stream knobs |
+| `tests/loud-failure.test.ts` | Loud-failure tests: corrupt/unreadable registry, event-stream death and recovery, log-sink failure, stream and inbox knobs |
 | `tests/inbox-failures.test.ts` | Inbox failure tests: messages dir listing failures, invalid request files, answer write failure/retry/expiry |
 | `tests/support.ts` | Shared test helpers (log/stderr harness, bounded readiness wait, temp state dir hooks) |
 | `tests/name-lookup.test.ts` | `lookupByName` behavior tests (exact, case-insensitive, ambiguous, missing) |

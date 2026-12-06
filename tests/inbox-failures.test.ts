@@ -7,7 +7,8 @@
  * - torn / invalid request file -> `inbox:request-invalid` once per file
  *   signature, log-only (no stderr, no condition, no response file), never
  *   re-read while unchanged, never any file content in the output. A present
- *   but unopenable file is logged once per file per errno code.
+ *   but unopenable file is logged once per consecutive errno code per file
+ *   (a change of code is logged again; every line counts toward the cap).
  * - invalid-request logging (including unreadable files) is bounded per invalid
  *   streak (a cap, one suppressed line, one streak-end summary); FIFOs,
  *   symlinks, directories and oversize files are rejected without being opened
@@ -49,6 +50,7 @@ import plugin, {
 } from "../src/index.js"
 import {
   awaitReady,
+  captureProcessStderr,
   codes,
   deferred,
   installStateDirHooks,
@@ -380,7 +382,7 @@ describe("invalid request files are logged once, never re-read, never content-le
     assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "pruned entry: the same-named file is judged afresh")
   })
 
-  test("a present request file that cannot be opened logs once per file per errno code, log-only", async () => {
+  test("a present request file that cannot be opened logs once per consecutive errno code, log-only", async () => {
     mkdirSync(messagesDir(), { recursive: true })
     writeFileSync(reqPath("locked"), JSON.stringify({ toSessionId: OWNED_SESSION, question: QUESTION_TEXT }))
     const original = fsPromises.open.bind(fsPromises)
@@ -1089,7 +1091,7 @@ describe("invalid-file bookkeeping details", () => {
     assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "size alone is part of the signature")
   })
 
-  test("an unreadable file is logged once per errno code: a different code is a new line", async () => {
+  test("an unreadable file is logged once per consecutive errno code: a change of code (and a flap back) is a new line", async () => {
     mkdirSync(messagesDir(), { recursive: true })
     writeFileSync(reqPath("locked"), "{}")
     const original = fsPromises.open.bind(fsPromises)
@@ -1103,9 +1105,15 @@ describe("invalid-file bookkeeping details", () => {
     assert.equal(w.logsNamed("inbox:request-invalid").length, 1)
     code = "EMFILE"
     await ticks(w, 3)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 2)
+    code = "EACCES"
+    await ticks(w, 3)
     const records = w.logsNamed("inbox:request-invalid")
-    assert.equal(records.length, 2)
-    assert.deepEqual(records.map((r) => r.fields.code), ["EACCES", "EMFILE"])
+    assert.deepEqual(
+      records.map((r) => r.fields.code),
+      ["EACCES", "EMFILE", "EACCES"],
+      "only the last judgement per file is remembered, so a flap is logged each time the code changes",
+    )
   })
 
   test("unreadable files count toward the cap and keep the streak open until they are gone", async () => {
@@ -1321,5 +1329,122 @@ describe("request reads", () => {
     await w.waitFor("inbox:response-written")
     assert.deepEqual(answerer.prompts, [QUESTION_TEXT])
     assert.equal(readResponse("req_env").reply, REPLY_TEXT)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Iteration 5 pins
+// ---------------------------------------------------------------------------
+
+describe("a throwing stderr writer cannot break the tick", () => {
+  test("dropping an expired answer while stderr throws still resolves, logs the drop, and uses the last resort line", async () => {
+    writeRegistry()
+    writeRequest("req_throw", OWNED_SESSION)
+    blockResponseRenames("req_throw")
+    const clock = fakeClock()
+    const w = startWatcher(answeringCtx().ctx, { now: clock.now, requestTimeoutMs: REQUEST_TIMEOUT_MS })
+    w.deps.stderr = () => {
+      throw new Error("stderr is closed")
+    }
+    const lastResort = captureProcessStderr("session-registry-sync: ERROR stderr writer failed")
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on("unhandledRejection", onUnhandled)
+    try {
+      await w.tick()
+      await w.waitFor("inbox:response-write-fail")
+      assert.equal(lastResort.lines.length, 1, "the DEGRADED transition line fell back to the last resort")
+      clock.advance(REQUEST_TIMEOUT_MS)
+      await awaitReady(w.tick(), "the drop tick to resolve despite a throwing stderr writer")
+      assert.equal(w.logsNamed("inbox:response-dropped").length, 1, "the drop is still logged")
+      assert.equal(lastResort.lines.length, 2, "the drop's ERROR line fell back to the last resort too")
+      assert.deepEqual(unhandled, [], "no unhandled rejection")
+    } finally {
+      process.off("unhandledRejection", onUnhandled)
+    }
+  })
+})
+
+describe("the injected request timeout governs the reply wait", () => {
+  test("a target that never replies yields a 'did not respond within <injected>ms' error response", async () => {
+    writeRegistry()
+    writeRequest("req_silent", OWNED_SESSION)
+    const timeoutMs = 4321
+    let nowMs = 7_000_000
+    mock.method(Date, "now", () => nowMs)
+    const w = startWatcher(parkedCtx(), { requestTimeoutMs: timeoutMs })
+    await w.tick()
+    await w.waitFor("inbox:processing")
+    nowMs += timeoutMs
+    await w.waitFor("inbox:response-written")
+    const error = readResponse("req_silent").error
+    assert.ok(
+      typeof error === "string" && error.includes(`did not respond within ${timeoutMs}ms`),
+      `unexpected error ${String(error)}`,
+    )
+  })
+})
+
+describe("non-regular and oversize entries are deduplicated by signature", () => {
+  const CAP = 64
+
+  test("an oversize file is logged once while unchanged and again when its size or only its mtime changes", async () => {
+    mkdirSync(messagesDir(), { recursive: true })
+    const write = (size: number): void => {
+      writeFileSync(reqPath("big"), "x".repeat(size))
+      utimesSync(reqPath("big"), FIXED_MTIME_SECONDS, FIXED_MTIME_SECONDS)
+    }
+    write(CAP * 2)
+    const w = startWatcher(parkedCtx(), { maxRequestBytes: CAP })
+    await ticks(w, MANY_TICKS)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "unchanged signature: logged once")
+
+    write(CAP * 3)
+    await ticks(w, 3)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "a different size is a new signature")
+
+    bumpMtime("big", 10)
+    await ticks(w, 3)
+    const records = w.logsNamed("inbox:request-invalid")
+    assert.equal(records.length, 3, "only a new mtime is a new signature")
+    assert.ok(records.every((r) => r.fields.causeClass === "too large"))
+  })
+
+  test("a non-regular entry is logged once while unchanged and again when its signature changes", async () => {
+    mkdirSync(reqPath("dir"), { recursive: true })
+    utimesSync(reqPath("dir"), FIXED_MTIME_SECONDS, FIXED_MTIME_SECONDS)
+    const w = startWatcher(parkedCtx())
+    await ticks(w, MANY_TICKS)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "unchanged signature: logged once")
+
+    utimesSync(reqPath("dir"), FIXED_MTIME_SECONDS + 10, FIXED_MTIME_SECONDS + 10)
+    await ticks(w, 3)
+    const records = w.logsNamed("inbox:request-invalid")
+    assert.equal(records.length, 2, "a new mtime is a new signature")
+    assert.ok(records.every((r) => r.fields.causeClass === "not a regular file"))
+  })
+})
+
+describe("only exact request names are requests", () => {
+  test("neighbouring names are ignored and a request whose id prefixes another id is still answered", async () => {
+    writeRegistry()
+    mkdirSync(messagesDir(), { recursive: true })
+    writeFileSync(join(messagesDir(), "notes.txt"), "{ torn")
+    writeFileSync(join(messagesDir(), "x.req.json.tmp"), "{ torn")
+    writeFileSync(join(messagesDir(), "x.req.json.bak"), "{ torn")
+    // A response for another id whose name starts with this id and also contains "req".
+    writeFileSync(join(messagesDir(), "req_ab.res.json"), JSON.stringify({ requestId: "req_ab", reply: "other" }))
+    writeRequest("req_a", OWNED_SESSION)
+    const answerer = answeringCtx()
+    const w = startWatcher(answerer.ctx)
+    await w.tick()
+    await w.waitFor("inbox:response-written")
+    assert.deepEqual(answerer.prompts, [QUESTION_TEXT], "req_a is answered despite req_ab.res.json")
+    assert.equal(readResponse("req_a").reply, REPLY_TEXT)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 0, "no neighbour is judged as a request")
+    await ticks(w, 3)
+    assert.equal(answerer.prompts.length, 1)
   })
 })

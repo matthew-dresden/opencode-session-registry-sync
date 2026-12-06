@@ -44,6 +44,7 @@ import plugin, {
 import {
   aborted,
   awaitReady,
+  captureProcessStderr,
   codes,
   deferred,
   installStateDirHooks,
@@ -90,24 +91,6 @@ function runLoopBounded(...args: Parameters<typeof runEventLoop>): Promise<void>
 /** superviseEventLoop with a failure deadline. */
 function superviseBounded(...args: Parameters<typeof superviseEventLoop>): Promise<void> {
   return awaitReady(superviseEventLoop(...args), "supervised event loop to finish")
-}
-
-/**
- * Mock process.stderr.write; collects lines starting with `prefix` and
- * resolves `firstMatch` when the first one arrives.
- */
-function captureProcessStderr(prefix: string): { lines: string[]; firstMatch: Promise<void> } {
-  const lines: string[] = []
-  const first = deferred()
-  mock.method(process.stderr, "write", (chunk: unknown) => {
-    const text = String(chunk)
-    if (text.startsWith(prefix)) {
-      lines.push(text)
-      first.resolve()
-    }
-    return true
-  })
-  return { lines, firstMatch: first.promise }
 }
 
 function validRegistryJson(): string {
@@ -752,7 +735,7 @@ const KNOBS: ReadonlyArray<{ variable: string; bad: string[]; good: string[] }> 
   { variable: MAX_REQUEST_BYTES_VAR, bad: ["abc", "0", "-1", "1.5", "1e3", "NaN"], good: ["1", "3", " 7 "] },
 ]
 
-describe("stream knobs", () => {
+describe("stream and inbox knobs", () => {
   test("defaults are 5 retries, 1000 ms backoff and a 60000 ms health window", () => {
     assert.equal(streamMaxRetries({}), 5)
     assert.equal(streamRetryMs({}), 1000)
