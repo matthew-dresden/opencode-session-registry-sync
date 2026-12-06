@@ -930,7 +930,7 @@ export class RegistryReadError extends Error {
 }
 
 const SESSION_DESCRIBE_REMEDIATION =
-  "the host session lookup failed; a registration that needed it is skipped. The host is asked again on later events only until the per-session failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that this plugin registers the session only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget"
+  "the host session lookup failed; a registration that needed it is skipped. The host is asked again on later events that need the lookup only until the per-session failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; after that, until the opencode session restarts and resets the budget, an update, rename or untitled create event that lacks directory or project id is skipped without asking the host while the session has no registry entry, and an event that carries both, or a create event that carries a title, still registers the session as received"
 
 /**
  * The host session lookup needed to complete a registration failed. Carries
@@ -1224,8 +1224,9 @@ const AUTOTITLE_FAILED_DETAIL =
 
 const SESSION_DESCRIBE_FAILED_DETAIL =
   `${PLUGIN_ID}: the host session lookup failed for one or more sessions, so their registration was skipped; ` +
-  "the host is asked again on later events only until each session's failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; " +
-  "after that a session registers only from an event that carries its own directory and project id, until the opencode session restarts and resets the budget; " +
+  "the host is asked again on later events that need the lookup only until each session's failure budget (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS) is spent; " +
+  "after that, until the opencode session restarts and resets the budget, an update, rename or untitled create event that lacks directory or project id is skipped without asking the host while the session has no registry entry, " +
+  "and an event that carries both, or a create event that carries a title, still registers the session as received; " +
   "the sync:fail log lines (error SessionDescribeError) and describe:exhausted lines carry the session ids."
 
 /**
