@@ -126,12 +126,23 @@ export function aborted(signal: AbortSignal): Promise<void> {
   })
 }
 
-/** Plugin context whose event stream parks until abort and whose session never answers. */
-export function parkedCtx(captured?: { tool?: SyncToolDefinition }): SyncPluginContext {
+/**
+ * Plugin context whose event stream replays `events` and then parks until
+ * abort. `session` overlays host session methods (the default session never
+ * answers); `onDrained` runs once the consumer has finished every replayed
+ * event (it pulls the next item only after processing the previous one).
+ */
+export function parkedCtx(
+  captured?: { tool?: SyncToolDefinition },
+  session: Partial<SyncPluginContext["session"]> = {},
+  events: ReadonlyArray<EventLike> = [],
+  onDrained?: () => void,
+): SyncPluginContext {
   return {
     session: {
       prompt: async () => undefined,
       context: async () => [],
+      ...session,
     },
     tool: {
       transform: async (callback) => {
@@ -147,6 +158,8 @@ export function parkedCtx(captured?: { tool?: SyncToolDefinition }): SyncPluginC
       subscribe(options) {
         const signal = options?.signal
         return (async function* (): AsyncGenerator<EventLike> {
+          for (const event of events) yield event
+          onDrained?.()
           if (signal) await aborted(signal)
         })()
       },

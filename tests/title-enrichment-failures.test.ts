@@ -59,29 +59,35 @@
  */
 
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { afterEach, beforeEach, describe, mock, test } from "node:test"
+import { describe, mock, test } from "node:test"
 
 import plugin, {
   AutoTitleError,
   ConfigError,
   SessionDescribeError,
-  SyncHealth,
   autoTitleMaxAttempts,
   createFindSessionTool,
   deriveAutoTitle,
   getRegistryPath,
   handleSessionEvent,
-  readIntegerEnv,
   readRegistry,
   runEventLoop,
   type RegistryEntry,
-  type SyncDeps,
   type SyncPluginContext,
   type SyncToolDefinition,
 } from "../src/index.js"
+import {
+  awaitReady,
+  codes,
+  deferred,
+  installStateDirHooks,
+  makeHarness,
+  parkedCtx,
+  type Harness,
+  type LogRecord,
+} from "./support.js"
 
 const MARKER = "SRS_HOST_ERROR_MARKER_c41e"
 const LOG_FILENAME = "session-registry-sync.log"
@@ -89,8 +95,6 @@ const MAX_ATTEMPTS_VAR = "SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS"
 const DEFAULT_MAX_ATTEMPTS = 3
 /** Lookup-failure budget used by the pure-core harness (the production knob defaults to the same value). */
 const DESCRIBE_BUDGET = 3
-const READY_TIMEOUT_VAR = "SESSION_REGISTRY_SYNC_TEST_READY_TIMEOUT_MS"
-const READY_TIMEOUT_DEFAULT_MS = 10_000
 const DESCRIBE_CONDITION = "session-describe-failed"
 const AUTOTITLE_CONDITION = "autotitle-failed"
 /** Chars of the session id kept in a derived auto-title (an existing, bounded format). */
@@ -109,54 +113,10 @@ const EXPECTED_DESCRIBE_DETAIL =
 /** A session id a hostile host could return: quote, newline and far beyond any sane length. */
 const HOSTILE_ID = `x"\ny${"z".repeat(500)}`
 
-let savedEnv: NodeJS.ProcessEnv = {}
 let stateDir = ""
-
-beforeEach(() => {
-  savedEnv = { ...process.env }
-  stateDir = mkdtempSync(join(tmpdir(), "srs-title-"))
-  process.env.SESSION_REGISTRY_SYNC_STATE_DIR = stateDir
+installStateDirHooks("srs-title-", (dir) => {
+  stateDir = dir
 })
-
-afterEach(() => {
-  mock.restoreAll()
-  for (const key of Object.keys(process.env)) {
-    if (!(key in savedEnv)) delete process.env[key]
-  }
-  Object.assign(process.env, savedEnv)
-  rmSync(stateDir, { recursive: true, force: true })
-})
-
-interface LogRecord {
-  event: string
-  fields: Record<string, unknown>
-}
-
-interface Harness {
-  deps: SyncDeps
-  stderr: string[]
-  logs: LogRecord[]
-  health: SyncHealth
-}
-
-function makeHarness(): Harness {
-  const stderr: string[] = []
-  const logs: LogRecord[] = []
-  const health = new SyncHealth()
-  const deps: SyncDeps = {
-    daemonId: "title-test-daemon",
-    deviceName: "title-test-device",
-    log: (event, fields) => {
-      logs.push({ event, fields: fields ?? {} })
-    },
-    heartbeat: 60 * 60 * 1000,
-    health,
-    stderr: (line) => {
-      stderr.push(line)
-    },
-  }
-  return { deps, stderr, logs, health }
-}
 
 /** Install the auto-title wiring (attempts map, budget and claim travel together). */
 function useClaim(h: Harness, maxAttempts: number, claim: (id: string, candidate: string) => Promise<string>): Map<string, number> {
@@ -196,10 +156,6 @@ function renamedEvent(sessionId: string, title: string): Record<string, unknown>
   return { type: "session.renamed", data: { sessionID: sessionId, title } }
 }
 
-function codes(health: SyncHealth): string[] {
-  return health.snapshot().map((c) => c.code)
-}
-
 function logsOf(logs: LogRecord[], event: string): LogRecord[] {
   return logs.filter((l) => l.event === event)
 }
@@ -232,22 +188,6 @@ function bareRenamed(sessionId: string): Record<string, unknown> {
 
 function readRegistryText(): string {
   return readFileSync(getRegistryPath(), "utf8")
-}
-
-async function awaitReady(ready: Promise<void>, what: string): Promise<void> {
-  const timeoutMs = readIntegerEnv(process.env, READY_TIMEOUT_VAR, {
-    defaultValue: READY_TIMEOUT_DEFAULT_MS,
-    min: 1,
-  })
-  let timer: NodeJS.Timeout | undefined
-  const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`readiness not reached: ${what}`)), timeoutMs)
-  })
-  try {
-    await Promise.race([ready, deadline])
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -985,16 +925,25 @@ describe("stale session-describe-failed membership", () => {
   test("same when auto-title fails for the session after it registers", async () => {
     const h = makeHarness()
     failingLookup(h, DESCRIBE_BUDGET)
-    useClaim(h, DEFAULT_MAX_ATTEMPTS, async () => {
+    let claims = 0
+    const attempts = useClaim(h, DEFAULT_MAX_ATTEMPTS, async () => {
+      claims += 1
       throw new Error(`claim exploded ${MARKER}`)
     })
     await handleSessionEvent(bareRenamed("ses_late"), h.deps)
     assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+    assert.equal(claims, 0, "the skipped registration made no claim")
 
     const outcome = await handleSessionEvent(untitledCreated("ses_late"), h.deps)
 
     assert.equal(outcome?.action, "created")
-    assert.deepEqual(codes(h.health), [])
+    assert.equal(claims, 1, "the registering event made one claim, which failed")
+    const failures = logsOf(h.logs, "autotitle:fail")
+    assert.equal(failures.length, 1)
+    assert.equal(failures[0]?.fields.sessionId, "ses_late")
+    assert.equal(failures[0]?.fields.attempt, 1)
+    assert.equal(attempts.get("ses_late"), 1, "the failed claim is counted, below the budget")
+    assert.deepEqual(codes(h.health), [], "the describe condition clears and the budget is not spent, so no autotitle condition")
   })
 
   test("a lookup that completes without a title also clears the membership (event still lacks dir/projectId)", async () => {
@@ -1125,7 +1074,7 @@ describe("host-controlled values are bounded", () => {
 
     for (let i = 0; i < 3; i += 1) await handleSessionEvent(untitledUpdate(HOSTILE_ID), h.deps)
 
-    assert.equal(attempts.size, 0, "no map growth for an oversize id")
+    assert.equal(attempts.size, 0, "no map growth for an id outside the allowlist")
     assert.deepEqual(codes(h.health), [])
     assert.equal(h.stderr.length, 0)
     assert.equal(claims, 3, "no budget bookkeeping: every event makes its single best-effort attempt")
@@ -1228,6 +1177,85 @@ describe("host-controlled values are bounded", () => {
       remediation: probe.remediation,
     })
   })
+})
+
+/** The session id allowlist is `[A-Za-z0-9_.-]{1,64}`: one row per rule. */
+const SESSION_ID_RULES: ReadonlyArray<{ rule: string; id: string; allowed: boolean }> = [
+  { rule: "65 chars (one past the cap)", id: "a".repeat(65), allowed: false },
+  { rule: "64 chars (exactly the cap)", id: "a".repeat(64), allowed: true },
+  { rule: "every allowlisted character class", id: "Az09_.-ses", allowed: true },
+  { rule: "a double quote", id: 'a"b', allowed: false },
+  { rule: "a newline", id: "a\nb", allowed: false },
+  { rule: "a space", id: "a b", allowed: false },
+  { rule: "a slash", id: "a/b", allowed: false },
+  { rule: "a non-ASCII character", id: "ses_\u00e9", allowed: false },
+]
+
+describe("session id allowlist rules", () => {
+  for (const row of SESSION_ID_RULES) {
+    const expectedToken = row.allowed ? row.id : SESSION_ID_PLACEHOLDER
+    const verdict = row.allowed ? "is used as-is and tracked" : `is replaced by the placeholder and never tracked`
+
+    test(`${row.rule}: ${verdict} (typed errors)`, () => {
+      const describeError = new SessionDescribeError(row.id, new Error("x"))
+      const claimError = new AutoTitleError(row.id, 1, 1, new Error("x"))
+      assert.equal(describeError.sessionId, expectedToken)
+      assert.equal(claimError.sessionId, expectedToken)
+      assert.ok(describeError.message.includes(expectedToken))
+      assert.ok(claimError.message.includes(expectedToken))
+    })
+
+    test(`${row.rule}: ${verdict} (auto-title claim failures)`, async () => {
+      const h = makeHarness()
+      const claimed: string[] = []
+      const attempts = useClaim(h, 1, async (id) => {
+        claimed.push(id)
+        throw new Error(`claim exploded ${MARKER}`)
+      })
+
+      await handleSessionEvent(untitledUpdate(row.id), h.deps)
+
+      assert.deepEqual(claimed, [row.id], "the host is always asked about the real id")
+      const failures = logsOf(h.logs, "autotitle:fail")
+      assert.equal(failures.length, 1)
+      assert.equal(failures[0]?.fields.sessionId, expectedToken)
+      if (row.allowed) {
+        assert.equal(attempts.get(row.id), 1, "the allowlisted id is counted")
+        assert.deepEqual(codes(h.health), [AUTOTITLE_CONDITION])
+        const exhausted = logsOf(h.logs, "autotitle:exhausted")
+        assert.equal(exhausted.length, 1)
+        assert.equal(exhausted[0]?.fields.sessionId, row.id)
+      } else {
+        assert.equal(attempts.size, 0, "no counter for a rejected id")
+        assert.deepEqual(codes(h.health), [], "no set membership for a rejected id")
+        assert.equal(logsOf(h.logs, "autotitle:exhausted").length, 0)
+      }
+    })
+
+    test(`${row.rule}: ${verdict} (lookup failures)`, async () => {
+      const h = makeHarness()
+      seedRegistry({ ses_other: { name: "other", summary: "other" } })
+      failingLookup(h, 1)
+
+      assert.equal(await handleSessionEvent(bareRenamed(row.id), h.deps), null)
+
+      const failures = logsOf(h.logs, "sync:fail")
+      assert.equal(failures.length, 1)
+      assert.equal(failures[0]?.fields.error, "SessionDescribeError")
+      assert.equal(failures[0]?.fields.sessionId, expectedToken)
+      if (row.allowed) {
+        assert.equal(h.health.lookupFailureCount(row.id), 1, "the allowlisted id is counted")
+        assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION])
+        const exhausted = logsOf(h.logs, "describe:exhausted")
+        assert.equal(exhausted.length, 1)
+        assert.equal(exhausted[0]?.fields.sessionId, row.id)
+      } else {
+        assert.equal(h.health.lookupFailureCount(row.id), 0, "no lookup count for a rejected id")
+        assert.deepEqual(codes(h.health), [], "no set membership for a rejected id")
+        assert.equal(logsOf(h.logs, "describe:exhausted").length, 0)
+      }
+    })
+  }
 })
 
 describe("titled event cleanup on the created path", () => {
@@ -1414,6 +1442,102 @@ describe("per-session bookkeeping lifecycle", () => {
     assert.deepEqual(codes(h.health), [], "the set is empty, so the condition clears")
   })
 
+  test("created path: an exhausted session that receives a title from the live lookup leaves the autotitle-failed set and loses its counter", async () => {
+    const h = makeHarness()
+    let claims = 0
+    const attempts = useClaim(h, 1, async () => {
+      claims += 1
+      throw new Error(`claim exploded ${MARKER}`)
+    })
+    let liveTitle = ""
+    h.deps.describe = {
+      maxFailures: DESCRIBE_BUDGET,
+      lookup: async () => ({ title: liveTitle, directory: DIRECTORY, projectId: "proj_test" }),
+    }
+
+    await handleSessionEvent(createdBare("ses_ltc"), h.deps)
+    assert.equal((await entryOf("ses_ltc"))?.name, undefined)
+    assert.equal(attempts.get("ses_ltc"), 1)
+    assert.deepEqual(codes(h.health), [AUTOTITLE_CONDITION])
+
+    liveTitle = "live-title"
+    const outcome = await handleSessionEvent(createdBare("ses_ltc"), h.deps)
+
+    assert.equal(outcome?.action, "created")
+    assert.equal(outcome?.name, "live-title")
+    assert.equal((await entryOf("ses_ltc"))?.name, "live-title")
+    assert.equal(claims, 1, "the lookup supplied the title, so no claim was made")
+    assert.equal(attempts.has("ses_ltc"), false, "the counter is removed")
+    assert.deepEqual(codes(h.health), [], "the set is empty, so the condition clears")
+  })
+
+  test("created path: a claim that succeeds after a failed attempt names the session and removes its counter", async () => {
+    const h = makeHarness()
+    let claims = 0
+    const attempts = useClaim(h, DEFAULT_MAX_ATTEMPTS, async (_id, candidate) => {
+      claims += 1
+      if (claims === 1) throw new Error(`claim exploded ${MARKER}`)
+      return candidate
+    })
+
+    await handleSessionEvent(untitledCreated("ses_cc"), h.deps)
+    assert.equal(attempts.get("ses_cc"), 1)
+    assert.equal((await entryOf("ses_cc"))?.name, undefined)
+
+    const outcome = await handleSessionEvent(untitledCreated("ses_cc"), h.deps)
+
+    const title = deriveAutoTitle(DIRECTORY, "ses_cc")
+    assert.equal(outcome?.action, "created")
+    assert.equal(outcome?.name, title)
+    assert.equal((await entryOf("ses_cc"))?.name, title)
+    assert.equal(claims, 2)
+    assert.equal(attempts.has("ses_cc"), false, "the counter is removed once the session is titled")
+  })
+
+  // The same "lookup fails for a known entry" rule on the created path: the event proceeds, nothing is raised.
+  test("created path: an unnamed EXISTING entry whose lookup fails is registered from its own fields; the failure is logged, no condition", async () => {
+    const h = makeHarness()
+    seedRegistry({ ses_known: { directory: "/kept/dir", projectId: "kept_proj", summary: "kept" } })
+    const lookups = failingLookup(h, DESCRIBE_BUDGET)
+
+    const outcome = await handleSessionEvent(createdBare("ses_known"), h.deps)
+
+    assert.equal(outcome?.action, "created", "the event proceeds instead of being skipped as a hollow registration")
+    assert.equal(lookups.calls(), 1)
+    const entry = await entryOf("ses_known")
+    assert.equal(entry?.directory, "/kept/dir")
+    assert.equal(entry?.projectId, "kept_proj")
+    assert.equal(entry?.name, undefined)
+    const lookup = logsOf(h.logs, "describe:lookup-failed")
+    assert.equal(lookup.length, 1)
+    assert.equal(lookup[0]?.fields.sessionId, "ses_known")
+    assert.equal(logsOf(h.logs, "sync:fail").length, 0)
+    assert.deepEqual(codes(h.health), [])
+    assert.equal(h.stderr.length, 0)
+  })
+
+  // An empty-string name is not a name: the claim must still run (hasName requires a non-empty name).
+  const EMPTY_NAME_EVENTS: ReadonlyArray<{ name: string; event: (id: string) => Record<string, unknown> }> = [
+    { name: "created", event: untitledCreated },
+    { name: "updated", event: untitledUpdate },
+  ]
+  for (const kind of EMPTY_NAME_EVENTS) {
+    test(`${kind.name}: an entry whose name is the empty string is unnamed, so an auto-title claim is attempted and names it`, async () => {
+      const h = makeHarness()
+      seedRegistry({ ses_empty: { name: "", directory: DIRECTORY, projectId: "proj_test" } })
+      const claimed: string[] = []
+      useClaim(h, DEFAULT_MAX_ATTEMPTS, async (id, candidate) => {
+        claimed.push(id)
+        return candidate
+      })
+
+      await handleSessionEvent(kind.event("ses_empty"), h.deps)
+
+      assert.deepEqual(claimed, ["ses_empty"])
+      assert.equal((await entryOf("ses_empty"))?.name, deriveAutoTitle(DIRECTORY, "ses_empty"))
+    })
+  }
+
   const LOOKUP_RESET_STEPS: ReadonlyArray<{ name: string; step: (h: Harness) => Promise<void> }> = [
     {
       name: "found named",
@@ -1456,44 +1580,6 @@ describe("per-session bookkeeping lifecycle", () => {
 // Knob and setup() wiring
 // ---------------------------------------------------------------------------
 
-function parkedCtx(
-  captured?: { tool?: SyncToolDefinition },
-  session: Partial<SyncPluginContext["session"]> = {},
-  events: ReadonlyArray<Record<string, unknown>> = [],
-  onDrained?: () => void,
-): SyncPluginContext {
-  return {
-    session: {
-      prompt: async () => undefined,
-      context: async () => [],
-      ...session,
-    },
-    tool: {
-      transform: async (callback) => {
-        await callback({
-          add: (tool) => {
-            if (captured) captured.tool = tool
-          },
-        })
-        return undefined
-      },
-    },
-    event: {
-      subscribe(options) {
-        const signal = options?.signal
-        return (async function* () {
-          for (const event of events) yield event
-          // The consumer pulls the next item only after it finished the previous event.
-          onDrained?.()
-          if (signal && !signal.aborted) {
-            await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }))
-          }
-        })()
-      },
-    },
-  }
-}
-
 describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
   test("default is 3; 1 is accepted; 0 and non-integers are rejected with ConfigError", () => {
     assert.equal(autoTitleMaxAttempts({}), DEFAULT_MAX_ATTEMPTS)
@@ -1519,10 +1605,34 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     })
   }
 
-  test("setup accepts 1", async () => {
+  test("setup wires a budget of 1: exactly one claim, then the session is exhausted and no further claim is made", async () => {
     process.env[MAX_ATTEMPTS_VAR] = "1"
-    const dispose = await plugin.setup(parkedCtx())
-    await dispose()
+    mock.method(process.stderr, "write", () => true)
+    const drained = deferred()
+    let updates = 0
+    const ctx = parkedCtx(
+      undefined,
+      {
+        get: async () => ({ title: "" }),
+        update: async () => {
+          updates += 1
+          throw new Error(`update exploded ${MARKER}`)
+        },
+      },
+      Array.from({ length: 3 }, () => untitledUpdate("ses_one")),
+      drained.resolve,
+    )
+
+    const dispose = await plugin.setup(ctx)
+    try {
+      await awaitReady(drained.promise, "event stream drained")
+    } finally {
+      await dispose()
+    }
+
+    assert.equal(updates, 1)
+    const logText = readFileSync(join(stateDir, LOG_FILENAME), "utf8")
+    assert.equal(logText.split("\n").filter((l) => l.includes('"autotitle:exhausted"')).length, 1)
   })
 
   test("setup wires the budget: a failing session.update is attempted exactly the configured number of times", async () => {
@@ -1534,10 +1644,7 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
       return true
     })
     let updates = 0
-    const drained: { resolve?: () => void; promise?: Promise<void> } = {}
-    drained.promise = new Promise<void>((resolve) => {
-      drained.resolve = resolve
-    })
+    const drained = deferred()
     const events = Array.from({ length: 6 }, () => untitledUpdate("ses_wired"))
     const captured: { tool?: SyncToolDefinition } = {}
     const ctx = parkedCtx(
@@ -1550,7 +1657,7 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
         },
       },
       events,
-      () => drained.resolve?.(),
+      drained.resolve,
     )
 
     const dispose = await plugin.setup(ctx)
@@ -1572,10 +1679,7 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
   test("setup wires the lookup budget: a failing session.get is asked exactly the configured number of times", async () => {
     process.env[MAX_ATTEMPTS_VAR] = "2"
     mock.method(process.stderr, "write", () => true)
-    const drained: { resolve?: () => void; promise?: Promise<void> } = {}
-    drained.promise = new Promise<void>((resolve) => {
-      drained.resolve = resolve
-    })
+    const drained = deferred()
     let gets = 0
     const ctx = parkedCtx(
       undefined,
@@ -1587,7 +1691,7 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
         update: async () => undefined,
       },
       Array.from({ length: 6 }, () => bareRenamed("ses_getfail")),
-      () => drained.resolve?.(),
+      drained.resolve,
     )
 
     const dispose = await plugin.setup(ctx)
@@ -1609,11 +1713,8 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     let gets = 0
     let updates = 0
     const run = async (events: ReadonlyArray<Record<string, unknown>>, session: Partial<SyncPluginContext["session"]>) => {
-      const drained: { resolve?: () => void; promise?: Promise<void> } = {}
-      drained.promise = new Promise<void>((resolve) => {
-        drained.resolve = resolve
-      })
-      const dispose = await plugin.setup(parkedCtx(undefined, session, events, () => drained.resolve?.()))
+      const drained = deferred()
+      const dispose = await plugin.setup(parkedCtx(undefined, session, events, drained.resolve))
       try {
         await awaitReady(drained.promise, "event stream drained")
       } finally {
@@ -1649,10 +1750,7 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
   })
 
   test("setup claim never overwrites a title the host already has (session.update is not called)", async () => {
-    const drained: { resolve?: () => void; promise?: Promise<void> } = {}
-    drained.promise = new Promise<void>((resolve) => {
-      drained.resolve = resolve
-    })
+    const drained = deferred()
     let gets = 0
     let updates = 0
     const ctx = parkedCtx(
@@ -1670,7 +1768,7 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
         },
       },
       [untitledCreated("ses_host")],
-      () => drained.resolve?.(),
+      drained.resolve,
     )
 
     const dispose = await plugin.setup(ctx)
@@ -1694,20 +1792,58 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     assert.equal(unavailable.length, 1)
   })
 
+  // Auto-title and lookup are wired only when the host offers BOTH session.get and session.update.
+  const PARTIAL_HOSTS: ReadonlyArray<{ name: string; method: "get" | "update" }> = [
+    { name: "only session.get", method: "get" },
+    { name: "only session.update", method: "update" },
+  ]
+  for (const host of PARTIAL_HOSTS) {
+    test(`a host with ${host.name}: one autotitle:unavailable log, no host call, the session still registers unnamed`, async () => {
+      mock.method(process.stderr, "write", () => true)
+      const drained = deferred()
+      let hostCalls = 0
+      const dispose = await plugin.setup(
+        parkedCtx(
+          undefined,
+          {
+            [host.method]: async () => {
+              hostCalls += 1
+              return { title: "" }
+            },
+          },
+          [untitledCreated("ses_partial_host")],
+          drained.resolve,
+        ),
+      )
+      try {
+        await awaitReady(drained.promise, "event stream drained")
+      } finally {
+        await dispose()
+      }
+
+      const events = readFileSync(join(stateDir, LOG_FILENAME), "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => (JSON.parse(l) as { event: string }).event)
+      assert.equal(events.filter((e) => e === "autotitle:unavailable").length, 1)
+      assert.equal(events.includes("sync:fail"), false)
+      assert.equal(events.filter((e) => e.startsWith("autotitle:") && e !== "autotitle:unavailable").length, 0)
+      assert.equal(hostCalls, 0, "neither the claim nor the lookup is wired")
+      const entry = await entryOf("ses_partial_host")
+      assert.equal(entry?.directory, DIRECTORY)
+      assert.equal(entry?.name, undefined)
+    })
+  }
+
   test("setup on a host without session.get/update: an untitled session registers unnamed, nothing degrades, one autotitle:unavailable log", async () => {
     const stderrLines: string[] = []
     mock.method(process.stderr, "write", (chunk: unknown) => {
       stderrLines.push(String(chunk))
       return true
     })
-    const drained: { resolve?: () => void; promise?: Promise<void> } = {}
-    drained.promise = new Promise<void>((resolve) => {
-      drained.resolve = resolve
-    })
+    const drained = deferred()
     const captured: { tool?: SyncToolDefinition } = {}
-    const ctx = parkedCtx(captured, {}, [untitledCreated("ses_nohost"), untitledUpdate("ses_nohost")], () =>
-      drained.resolve?.(),
-    )
+    const ctx = parkedCtx(captured, {}, [untitledCreated("ses_nohost"), untitledUpdate("ses_nohost")], drained.resolve)
 
     const dispose = await plugin.setup(ctx)
     let banner = ""
