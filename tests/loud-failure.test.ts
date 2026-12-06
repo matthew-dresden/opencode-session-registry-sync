@@ -13,17 +13,9 @@
  */
 
 import assert from "node:assert/strict"
-import {
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
-import { tmpdir } from "node:os"
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { afterEach, beforeEach, describe, mock, test } from "node:test"
+import { describe, mock, test } from "node:test"
 
 import plugin, {
   ConfigError,
@@ -36,7 +28,6 @@ import plugin, {
   getRegistryPath,
   getStateDir,
   handleSessionEvent,
-  readIntegerEnv,
   readRegistry,
   runEventLoop,
   startInbox,
@@ -44,10 +35,20 @@ import plugin, {
   streamMaxRetries,
   streamRetryMs,
   superviseEventLoop,
-  type SyncDeps,
   type SyncPluginContext,
   type SyncToolDefinition,
 } from "../src/index.js"
+import {
+  aborted,
+  awaitReady,
+  codes,
+  deferred,
+  installStateDirHooks,
+  makeHarness,
+  parkedCtx,
+  type EventLike,
+  type LogRecord,
+} from "./support.js"
 
 const MARKER = "SRS_CORRUPT_CONTENT_MARKER_7f3a"
 const LOG_FILENAME = "session-registry-sync.log"
@@ -59,67 +60,10 @@ const HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
 const HEALTHY_MS_DEFAULT = 60_000
 /** Backoff far beyond any test run: it can only end through abort, never by elapsing. */
 const NEVER_ELAPSING_RETRY_MS = 60 * 60 * 1000
-/** Failure deadline for deferred readiness waits (a hang becomes a clear assertion). */
-const READY_TIMEOUT_VAR = "SESSION_REGISTRY_SYNC_TEST_READY_TIMEOUT_MS"
-const READY_TIMEOUT_DEFAULT_MS = 10_000
-
-let savedEnv: NodeJS.ProcessEnv = {}
 let stateDir = ""
-// The production backoff timer is unref'd (it must not hold the host process
-// open), so the test process needs its own handle to stay alive while a loop
-// is parked in a retry delay.
-const KEEP_ALIVE_INTERVAL_MS = 60_000
-let keepAlive: NodeJS.Timeout | undefined
-
-beforeEach(() => {
-  keepAlive = setInterval(() => {}, KEEP_ALIVE_INTERVAL_MS)
-  savedEnv = { ...process.env }
-  stateDir = mkdtempSync(join(tmpdir(), "srs-loud-"))
-  process.env.SESSION_REGISTRY_SYNC_STATE_DIR = stateDir
+installStateDirHooks("srs-loud-", (dir) => {
+  stateDir = dir
 })
-
-afterEach(() => {
-  clearInterval(keepAlive)
-  mock.restoreAll()
-  for (const key of Object.keys(process.env)) {
-    if (!(key in savedEnv)) delete process.env[key]
-  }
-  Object.assign(process.env, savedEnv)
-  rmSync(stateDir, { recursive: true, force: true })
-})
-
-interface LogRecord {
-  event: string
-  fields: Record<string, unknown>
-}
-
-interface Harness {
-  deps: SyncDeps
-  stderr: string[]
-  logs: LogRecord[]
-  health: SyncHealth
-}
-
-function makeHarness(onLog?: (record: LogRecord) => void): Harness {
-  const stderr: string[] = []
-  const logs: LogRecord[] = []
-  const health = new SyncHealth()
-  const deps: SyncDeps = {
-    daemonId: "loud-test-daemon",
-    deviceName: "loud-test-device",
-    log: (event, fields) => {
-      const record = { event, fields: fields ?? {} }
-      logs.push(record)
-      onLog?.(record)
-    },
-    heartbeat: 60 * 60 * 1000,
-    health,
-    stderr: (line) => {
-      stderr.push(line)
-    },
-  }
-  return { deps, stderr, logs, health }
-}
 
 function createdEvent(sessionId: string, title: string): Record<string, unknown> {
   return {
@@ -130,27 +74,6 @@ function createdEvent(sessionId: string, title: string): Record<string, unknown>
       projectID: "proj_test",
       location: { directory: "/Users/dev/demo-project" },
     },
-  }
-}
-
-function codes(health: SyncHealth): string[] {
-  return health.snapshot().map((c) => c.code)
-}
-
-/** Wait for a deferred that a hook resolves; fail clearly at the env-configured deadline. */
-async function awaitReady(ready: Promise<void>, what: string): Promise<void> {
-  const timeoutMs = readIntegerEnv(process.env, READY_TIMEOUT_VAR, {
-    defaultValue: READY_TIMEOUT_DEFAULT_MS,
-    min: 1,
-  })
-  let timer: NodeJS.Timeout | undefined
-  const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`readiness not reached: ${what}`)), timeoutMs)
-  })
-  try {
-    await Promise.race([ready, deadline])
-  } finally {
-    clearTimeout(timer)
   }
 }
 
@@ -404,15 +327,7 @@ describe("corrupt registry is loud", () => {
 // Row 01: event stream death
 // ---------------------------------------------------------------------------
 
-type EventLike = { type?: unknown; data?: unknown; properties?: unknown }
 type Plan = (signal: AbortSignal) => AsyncIterable<EventLike>
-
-function aborted(signal: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve) => {
-    if (signal.aborted) resolve()
-    else signal.addEventListener("abort", () => resolve(), { once: true })
-  })
-}
 
 /** Throws synchronously from subscribe(). */
 const throwOnSubscribe: Plan = () => {
@@ -454,14 +369,6 @@ function fakeEvents(plans: Plan[]): { events: SyncPluginContext["event"]; calls:
       },
     },
   }
-}
-
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve: () => void = () => {}
-  const promise = new Promise<void>((r) => {
-    resolve = r
-  })
-  return { promise, resolve }
 }
 
 const FAST = { maxRetries: 3, retryMs: 0, healthyMs: HEALTHY_MS_DEFAULT }
@@ -822,33 +729,6 @@ describe("logger failures are loud", () => {
 // ---------------------------------------------------------------------------
 // Knobs and setup() wiring
 // ---------------------------------------------------------------------------
-
-function parkedCtx(captured?: { tool?: SyncToolDefinition }): SyncPluginContext {
-  return {
-    session: {
-      prompt: async () => undefined,
-      context: async () => [],
-    },
-    tool: {
-      transform: async (callback) => {
-        await callback({
-          add: (tool) => {
-            if (captured) captured.tool = tool
-          },
-        })
-        return undefined
-      },
-    },
-    event: {
-      subscribe(options) {
-        const signal = options?.signal
-        return (async function* (): AsyncGenerator<EventLike> {
-          if (signal) await aborted(signal)
-        })()
-      },
-    },
-  }
-}
 
 async function setupPlugin(
   ctx?: SyncPluginContext,

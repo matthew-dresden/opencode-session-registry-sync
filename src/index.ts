@@ -70,16 +70,28 @@
  * opencode session restarts), `registry-unreadable` (the registry file is
  * corrupt or cannot be read during event sync, find_session or the inbox
  * read; the plugin never overwrites it; clears on the next successful
- * registry read) and `log-sink-failed` (the diagnostic log cannot be written;
- * clears on the next successful append). A dropped event stream is
- * resubscribed with backoff before it is declared dead. If a loud channel
- * itself fails (a throwing stderr writer or log sink handler) a last-resort
+ * registry read), `log-sink-failed` (the diagnostic log cannot be written;
+ * clears on the next successful append), `inbox-unreadable` (the inbox
+ * messages dir cannot be listed for a reason other than not existing yet;
+ * logged as `inbox:readdir-fail` once per failure streak; clears on the next
+ * successful listing, including ENOENT) and `inbox-response-write-failed` (an
+ * ask_session answer could not be written; logged as
+ * `inbox:response-write-fail` once per streak, the answer is kept in memory
+ * and retried each poll tick until it is written or INBOX_REQUEST_TIMEOUT_MS
+ * has elapsed, when it is dropped with `inbox:response-dropped` and one
+ * stderr ERROR line; clears on the next successful response write while no
+ * other write is still failing). A request file that is torn or not a valid
+ * request is deliberately log-only (`inbox:request-invalid`, once per file
+ * signature, no content, no stderr, no condition, no response file): the
+ * messages dir is shared by every session on the host, so the writer of the
+ * file owns the fix. A dropped event stream is resubscribed with backoff
+ * before it is declared dead. If a loud channel itself fails (a throwing
+ * stderr writer or log sink handler) a last-resort
  * `session-registry-sync: ERROR ...` line goes straight to process stderr.
  *
  * Not yet covered by the loud channels (best-effort, a later change
  * addresses them): registry write failures during event sync and auto-title
- * or session-enrichment failures are logged only; the inbox directory
- * listing, request-file read and response write failures are not surfaced.
+ * or session-enrichment failures are logged only.
  * Cause tokens and embedded paths in loud output are sanitized (allowlisted
  * tokens, escaped control characters) so no value can forge or split a line.
  */
@@ -366,7 +378,12 @@ export interface SyncToolDefinition {
 // Sync health: the loud channels for conditions that impair sync or its diagnostics.
 // ---------------------------------------------------------------------------
 
-export type DegradedCode = "event-stream-dead" | "registry-unreadable" | "log-sink-failed"
+export type DegradedCode =
+  | "event-stream-dead"
+  | "registry-unreadable"
+  | "log-sink-failed"
+  | "inbox-unreadable"
+  | "inbox-response-write-failed"
 
 export interface DegradedCondition {
   code: DegradedCode
@@ -465,8 +482,13 @@ function lastResortStderr(what: string, cause: unknown): void {
 function reportDegraded(channels: HealthChannels, code: DegradedCode, detail: string): void {
   const safeDetail = escapeControl(detail)
   if (!channels.health.report(code, safeDetail)) return
+  writeStderrLine(channels, `${PLUGIN_ID}: DEGRADED ${code}: ${safeDetail}`)
+}
+
+/** One stderr line through the injected writer; a throwing writer goes to the last resort instead. */
+function writeStderrLine(channels: HealthChannels, line: string): void {
   try {
-    channels.stderr(`${PLUGIN_ID}: DEGRADED ${code}: ${safeDetail}`)
+    channels.stderr(line)
   } catch (err: unknown) {
     lastResortStderr("stderr writer failed", err)
   }
@@ -1040,6 +1062,21 @@ function errorFields(err: unknown): Record<string, unknown> {
   return { error: err instanceof Error ? err.message : String(err) }
 }
 
+/**
+ * Structured log fields for a filesystem failure on a known path: allowlisted
+ * error name and errno token, the escaped path and a remediation. Never the
+ * raw error message (it can embed paths or content).
+ */
+function fsFailureFields(err: unknown, path: string, remediation: string): Record<string, unknown> {
+  return {
+    error: causeToken(err instanceof Error ? err.name : typeof err),
+    component: PLUGIN_ID,
+    code: errnoOrName(err),
+    path: escapeControl(path),
+    remediation,
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Live-entry listing and name lookup (find_session core).
 // ---------------------------------------------------------------------------
@@ -1255,6 +1292,7 @@ async function askAndWaitForReply(
   targetSessionId: string,
   question: string,
   timeoutMs: number,
+  pollMs: number,
   abort: AbortSignal | undefined,
 ): Promise<string> {
   const sentAt = Date.now()
@@ -1262,7 +1300,7 @@ async function askAndWaitForReply(
   const deadline = sentAt + timeoutMs
   while (true) {
     if (abort?.aborted) throw new Error("Aborted")
-    await delay(RESPONSE_POLL_MS, abort)
+    await delay(pollMs, abort)
     if (Date.now() >= deadline) {
       throw new Error(`Session ${targetSessionId} did not respond within ${timeoutMs}ms`)
     }
@@ -1292,6 +1330,70 @@ async function askAndWaitForReply(
   }
 }
 
+const REQUEST_SUFFIX = ".req.json"
+
+const INBOX_UNREADABLE_REMEDIATION =
+  "check the permissions of the messages dir and that the path is a directory; ask_session requests cannot be delivered until it is readable"
+
+const REQUEST_INVALID_REMEDIATION =
+  "the process that wrote this request file must rewrite it as a complete JSON object with non-empty string toSessionId and question fields, or remove it; this watcher does not touch it"
+
+const RESPONSE_WRITE_REMEDIATION =
+  "check the permissions and free disk space of the messages dir and remove anything blocking the response file path; the answer is retried until the request timeout elapses"
+
+type InvalidRequestCause = "invalid JSON" | "missing toSessionId" | "missing question" | "root is not an object"
+
+type RequestJudgement = { ok: true; request: FileRequest } | { ok: false; causeClass: InvalidRequestCause }
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0
+}
+
+/** Parse and validate a request file; the requestId is the file name stem, never a field of the content. */
+function judgeRequest(requestId: string, raw: string): RequestJudgement {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return { ok: false, causeClass: "invalid JSON" }
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, causeClass: "root is not an object" }
+  }
+  const candidate = parsed as Record<string, unknown>
+  if (!nonEmptyString(candidate.toSessionId)) return { ok: false, causeClass: "missing toSessionId" }
+  if (!nonEmptyString(candidate.question)) return { ok: false, causeClass: "missing question" }
+  return {
+    ok: true,
+    request: {
+      requestId,
+      toSessionId: candidate.toSessionId,
+      question: candidate.question,
+      createdAt: typeof candidate.createdAt === "number" ? candidate.createdAt : 0,
+    },
+  }
+}
+
+/** Injection seams for the inbox watcher (tests); production uses the defaults. */
+export interface InboxOptions {
+  /** Clock for the pending-response deadline (default Date.now). */
+  now?: () => number
+  /** Reply-wait budget and the deadline for retrying a failed response write (default INBOX_REQUEST_TIMEOUT_MS). */
+  requestTimeoutMs?: number
+  /** Poll interval while waiting for the target's reply (default RESPONSE_POLL_MS). */
+  responsePollMs?: number
+}
+
+/** An answer whose write failed: kept in memory and retried each tick until it lands or expires. */
+interface PendingResponse {
+  response: FileResponse
+  /** Epoch ms (injected clock) of the first failed write; the retry deadline counts from here. */
+  producedAt: number
+  /** Last errno token, for the drop line. */
+  code: string
+  retrying: boolean
+}
+
 // startInbox is exported as a test seam (the git plugin injects `env` for the
 // same reason): the validation harness exercises routing against a temp
 // registry without a live daemon. It returns the poll tick so tests drive
@@ -1301,31 +1403,209 @@ export function startInbox(
   deps: SyncDeps,
   env: NodeJS.ProcessEnv,
   onDispose: (task: () => Promise<void>) => void,
+  options: InboxOptions = {},
 ): () => Promise<void> {
+  const now = options.now ?? Date.now
+  const requestTimeoutMs = options.requestTimeoutMs ?? INBOX_REQUEST_TIMEOUT_MS
+  const responsePollMs = options.responsePollMs ?? RESPONSE_POLL_MS
+  /** Requests whose question is in flight to the target session. */
   const processing = new Set<string>()
+  /** Answers produced but not yet written; the id stays out of re-processing meanwhile. */
+  const pending = new Map<string, PendingResponse>()
+  /** Requests whose answer was dropped at the deadline; not re-asked while the request file remains. */
+  const abandoned = new Set<string>()
+  /**
+   * Invalid request files, file name -> judgement key: `sig:<size>:<mtimeMs>`
+   * (unchanged signature = skip the re-read) or `unreadable:<errno>`. Pruned
+   * when the file leaves the directory listing, so memory stays bounded.
+   */
+  const invalidRequests = new Map<string, string>()
   let disposed = false
-  // One log line per registry-read failure streak (a successful read ends it).
+  // One log line per failure streak (a success ends it).
   let registryReadFailing = false
-  const tick = async (): Promise<void> => {
-    if (disposed) return
-    let files: string[]
+  let inboxListFailing = false
+  const messagesDir = getMessagesDir(env)
+
+  /** Writes the response; a failure keeps the answer pending (log + condition once per streak). */
+  const writeResponse = async (requestId: string, response: FileResponse, retry: boolean): Promise<void> => {
+    const path = join(messagesDir, `${requestId}.res.json`)
     try {
-      files = await fs.readdir(getMessagesDir(env))
-    } catch {
+      await writeJsonAtomic(path, response)
+    } catch (err: unknown) {
+      const code = errnoOrName(err)
+      const known = pending.get(requestId)
+      if (known) {
+        known.code = code
+        return
+      }
+      pending.set(requestId, { response, producedAt: now(), code, retrying: false })
+      deps.log("inbox:response-write-fail", {
+        requestId: escapeControl(requestId),
+        ...fsFailureFields(err, path, RESPONSE_WRITE_REMEDIATION),
+      })
+      reportDegraded(
+        deps,
+        "inbox-response-write-failed",
+        `${PLUGIN_ID}: cannot write response file ${path} for request ${requestId} (${code}); ` +
+          `the asking session does not receive the answer yet. ${RESPONSE_WRITE_REMEDIATION}.`,
+      )
       return
     }
-    for (const file of files) {
-      if (!file.endsWith(".req.json")) continue
-      const requestId = file.replace(".req.json", "")
-      if (processing.has(requestId)) continue
-      if (files.includes(`${requestId}.res.json`)) continue
-      let req: FileRequest | null
-      try {
-        req = JSON.parse(await fs.readFile(join(getMessagesDir(env), file), "utf8")) as FileRequest
-      } catch {
+    pending.delete(requestId)
+    deps.log("inbox:response-written", { requestId: escapeControl(requestId), retry })
+    if (pending.size === 0) deps.health.clear("inbox-response-write-failed")
+  }
+
+  /** Give up on an answer whose deadline passed: the asker has already timed out. */
+  const dropResponse = (requestId: string, entry: PendingResponse): void => {
+    pending.delete(requestId)
+    abandoned.add(requestId)
+    const safeId = escapeControl(requestId)
+    deps.log("inbox:response-dropped", { requestId: safeId, code: entry.code })
+    writeStderrLine(
+      deps,
+      `${PLUGIN_ID}: ERROR inbox response for request ${safeId} dropped after ${requestTimeoutMs}ms ` +
+        `(last cause ${entry.code}); the asking session never received the answer. ${RESPONSE_WRITE_REMEDIATION}.`,
+    )
+  }
+
+  const retryPendingResponses = async (): Promise<void> => {
+    for (const [requestId, entry] of [...pending]) {
+      if (entry.retrying) continue
+      if (now() - entry.producedAt >= requestTimeoutMs) {
+        dropResponse(requestId, entry)
         continue
       }
-      if (!req?.toSessionId || !req.question) continue
+      entry.retrying = true
+      try {
+        await writeResponse(requestId, entry.response, true)
+      } finally {
+        entry.retrying = false
+      }
+    }
+  }
+
+  /** Lists the messages dir: undefined when it cannot be listed (ENOENT quietly, other errors loudly). */
+  const listMessages = async (): Promise<string[] | undefined> => {
+    try {
+      const files = await fs.readdir(messagesDir)
+      inboxListFailing = false
+      deps.health.clear("inbox-unreadable")
+      return files
+    } catch (err: unknown) {
+      if ((err as { code?: unknown } | null)?.code === "ENOENT") {
+        inboxListFailing = false
+        deps.health.clear("inbox-unreadable")
+        return undefined
+      }
+      if (!inboxListFailing) {
+        inboxListFailing = true
+        deps.log("inbox:readdir-fail", fsFailureFields(err, messagesDir, INBOX_UNREADABLE_REMEDIATION))
+      }
+      reportDegraded(
+        deps,
+        "inbox-unreadable",
+        `${PLUGIN_ID}: cannot read inbox messages dir ${messagesDir} (${errnoOrName(err)}); ` +
+          `ask_session requests are not being delivered. ${INBOX_UNREADABLE_REMEDIATION}.`,
+      )
+      return undefined
+    }
+  }
+
+  /** Log an invalid request once per distinct judgement key (log-only; the writer owns the fix). */
+  const noteInvalidRequest = (file: string, key: string, fields: Record<string, unknown>): void => {
+    if (invalidRequests.get(file) === key) return
+    invalidRequests.set(file, key)
+    deps.log("inbox:request-invalid", {
+      file: escapeControl(file),
+      component: PLUGIN_ID,
+      ...fields,
+      remediation: REQUEST_INVALID_REMEDIATION,
+    })
+  }
+
+  /** A present request file that cannot be read: ENOENT means it vanished, anything else is logged once per streak. */
+  const unreadableRequest = (file: string, err: unknown): undefined => {
+    if ((err as { code?: unknown } | null)?.code === "ENOENT") {
+      invalidRequests.delete(file)
+      return undefined
+    }
+    const code = errnoOrName(err)
+    noteInvalidRequest(file, `unreadable:${code}`, { causeClass: "unreadable", code })
+    return undefined
+  }
+
+  /**
+   * Read and judge one request file. Returns the request only when it is
+   * valid; an invalid file with an unchanged signature (stat taken before the
+   * read, so a concurrent rewrite is re-judged next tick) is skipped unread.
+   */
+  const readRequest = async (file: string, requestId: string): Promise<FileRequest | undefined> => {
+    const path = join(messagesDir, file)
+    let signature: string
+    let raw: string
+    try {
+      const st = await fs.stat(path)
+      signature = `sig:${st.size}:${st.mtimeMs}`
+      if (invalidRequests.get(file) === signature) return undefined
+      raw = await fs.readFile(path, "utf8")
+    } catch (err: unknown) {
+      return unreadableRequest(file, err)
+    }
+    const judged = judgeRequest(requestId, raw)
+    if (!judged.ok) {
+      noteInvalidRequest(file, signature, { causeClass: judged.causeClass })
+      return undefined
+    }
+    invalidRequests.delete(file)
+    return judged.request
+  }
+
+  const prune = (files: readonly string[]): void => {
+    const present = new Set(files)
+    for (const file of [...invalidRequests.keys()]) if (!present.has(file)) invalidRequests.delete(file)
+    for (const requestId of [...abandoned]) if (!present.has(`${requestId}${REQUEST_SUFFIX}`)) abandoned.delete(requestId)
+  }
+
+  const deliver = async (requestId: string, req: FileRequest): Promise<void> => {
+    deps.log("inbox:processing", { requestId, toSessionId: req.toSessionId })
+    let response: FileResponse
+    try {
+      const reply = await askAndWaitForReply(
+        ctx.session,
+        req.toSessionId,
+        req.question,
+        requestTimeoutMs,
+        responsePollMs,
+        undefined,
+      )
+      response = { requestId, reply, createdAt: Date.now() }
+      deps.log("inbox:responded", { requestId, replyChars: reply.length })
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      response = { requestId, error: errMsg, createdAt: Date.now() }
+      deps.log("inbox:process-error", { requestId, error: errMsg })
+    }
+    try {
+      await writeResponse(requestId, response, false)
+    } finally {
+      processing.delete(requestId)
+    }
+  }
+
+  const tick = async (): Promise<void> => {
+    if (disposed) return
+    await retryPendingResponses()
+    const files = await listMessages()
+    if (!files) return
+    prune(files)
+    for (const file of files) {
+      if (!file.endsWith(REQUEST_SUFFIX)) continue
+      const requestId = file.slice(0, -REQUEST_SUFFIX.length)
+      if (processing.has(requestId) || pending.has(requestId) || abandoned.has(requestId)) continue
+      if (files.includes(`${requestId}.res.json`)) continue
+      const req = await readRequest(file, requestId)
+      if (!req) continue
       let entry: RegistryEntry | undefined
       try {
         entry = (await readRegistry(env)).sessions[req.toSessionId]
@@ -1343,27 +1623,7 @@ export function startInbox(
       }
       if (!entry?.daemonId || entry.daemonId !== deps.daemonId) continue
       processing.add(requestId)
-      void (async () => {
-        deps.log("inbox:processing", { requestId, toSessionId: req.toSessionId })
-        let response: FileResponse
-        try {
-          const reply = await askAndWaitForReply(
-            ctx.session,
-            req.toSessionId,
-            req.question,
-            INBOX_REQUEST_TIMEOUT_MS,
-            undefined,
-          )
-          response = { requestId, reply, createdAt: Date.now() }
-          deps.log("inbox:responded", { requestId, replyChars: reply.length })
-        } catch (err: unknown) {
-          const errMsg = err instanceof Error ? err.message : String(err)
-          response = { requestId, error: errMsg, createdAt: Date.now() }
-          deps.log("inbox:process-error", { requestId, error: errMsg })
-        }
-        await writeJsonAtomic(join(getMessagesDir(env), `${requestId}.res.json`), response).catch(() => {})
-        processing.delete(requestId)
-      })()
+      void deliver(requestId, req)
     }
   }
   const timer = setInterval(() => void tick(), INBOX_POLL_MS)

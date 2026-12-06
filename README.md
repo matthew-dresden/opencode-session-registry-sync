@@ -91,7 +91,9 @@ Runtime failures never throw into the host; an invalid configuration value
 (see the Configuration table) instead fails plugin startup with a
 `ConfigError`; startup also fails with a plain `Error` when no state dir can
 be resolved. These never fail silently: registry reads during event sync,
-`find_session` and the inbox; the event stream; and the diagnostic log. When one of them impairs sync or its diagnostics, the
+`find_session` and the inbox; the event stream; the diagnostic log; listing
+the inbox messages dir; and writing inbox responses (invalid request files
+are logged, see below). When one of them impairs sync or its diagnostics, the
 plugin reports it through two operator-visible channels:
 
 1. One stderr line per transition (not per event):
@@ -114,6 +116,8 @@ directly to process stderr and logging continues.
 | `event-stream-dead` | The event subscription failed (error or clean end) more than `SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES` times in a row without a stream staying alive for `SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS`, or the event loop crashed unexpectedly; created/renamed/deleted sessions are no longer synced | Never; only a restart of the opencode session | Restart the opencode session; check the opencode server |
 | `registry-unreadable` | The registry file is corrupt (invalid JSON, wrong root, unknown schema version, `sessions` not an object) or cannot be read (for example a permission error or the path is a directory). The plugin never overwrites it | The next successful event sync, `find_session` lookup, or inbox registry read (the inbox reads the registry only while a request file is pending) | Inspect or repair the file, or remove it to start from an empty registry |
 | `log-sink-failed` | The diagnostic log (`session-registry-sync.log` in the state dir) cannot be written, so diagnostics are being lost | The next successful log append | Check permissions and free disk space of the state dir |
+| `inbox-unreadable` | The inbox messages dir (`messages` in the state dir) cannot be listed for a reason other than not existing yet (for example the path is a file, or a permission error), so `ask_session` requests are not delivered. A missing dir (ENOENT) is the normal not-yet-created state: no log, no condition. Logged once per failure streak as `inbox:readdir-fail` | The next successful listing of the messages dir (a missing dir counts) | Check that the path is a directory and its permissions |
+| `inbox-response-write-failed` | The answer to an `ask_session` request could not be written (`<requestId>.res.json` in the messages dir). Logged once per failure streak as `inbox:response-write-fail`. The answer is kept in memory and retried on each poll tick (about once a second) until it is written or 5 minutes (the request timeout, after which the asker has given up) have passed since the first failed write; the target session is not asked again meanwhile. At the deadline the answer is dropped: `inbox:response-dropped` is logged and one `session-registry-sync: ERROR inbox response for request <id> dropped ...` stderr line is written | The next successful response write, unless another response write is still failing. Dropping an answer does not clear it | Check permissions and free disk space of the messages dir and remove anything blocking the response file path |
 
 Details name the component, the failing path, the cause class or errno code
 and a remediation sentence. They never include file content or raw parser
@@ -122,10 +126,23 @@ allowlist `[A-Za-z0-9_.-]{1,64}` and replaced by `unknown` otherwise, and
 control characters in paths are escaped (`\uXXXX`), so no error value can
 forge or split a stderr line or banner.
 
+An invalid inbox request file is deliberately log-only. A request file that
+cannot be parsed (for example a torn write), is not a JSON object, lacks a
+non-empty string `toSessionId` or `question`, or is present but unreadable is
+logged once per file signature (size plus mtime) as `inbox:request-invalid`
+with the file name, a cause class (`invalid JSON`, `root is not an object`,
+`missing toSessionId`, `missing question`, or `unreadable` with the errno
+code) and a remediation; never with file content or the parser message. It
+raises no stderr line and no degraded condition, and no response file is
+written: the messages dir is shared by every session on the host, every
+watcher sees the same file, and the process that wrote it owns the fix. The
+file is not re-read while its signature is unchanged; a rewrite is judged
+again, and the bookkeeping entry is dropped when the file leaves the
+directory.
+
 Not yet covered by the loud channels (best-effort; a later change addresses
 them): registry write failures during event sync and auto-title or
-session-enrichment failures are logged only, and failures to list the inbox
-directory, read a request file or write a response file are not surfaced.
+session-enrichment failures are logged only.
 
 ## Pipeline
 
@@ -179,6 +196,8 @@ Security gates:
 | `src/index.ts` | The plugin (single-source: all plugin logic lives in this one file) |
 | `tests/registry-sync.test.ts` | Registration and rename-trail behavior tests |
 | `tests/loud-failure.test.ts` | Loud-failure tests: corrupt/unreadable registry, event-stream death and recovery, log-sink failure, stream knobs |
+| `tests/inbox-failures.test.ts` | Inbox failure tests: messages dir listing failures, invalid request files, answer write failure/retry/expiry |
+| `tests/support.ts` | Shared test helpers (log/stderr harness, bounded readiness wait, temp state dir hooks) |
 | `tests/name-lookup.test.ts` | `lookupByName` behavior tests (exact, case-insensitive, ambiguous, missing) |
 | `tests/check-tarball.test.ts` | Tarball policy tests (allowlist, missing required file, secret content) |
 | `tests/check-tarball-cli.test.ts` | End-to-end tarball gate tests (real `npm pack` via the CLI, plain and symlinked path) |
