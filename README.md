@@ -26,7 +26,9 @@ Licensed Apache-2.0 (see `LICENSE` and `NOTICE`).
 6. Untitled sessions are auto-titled at registration time
    (`<project-dir-basename>-<session-id-short>`) through the SDK session
    surface, so the entry is addressable by name from birth. An existing
-   non-empty title is never overwritten.
+   non-empty title is never overwritten. A failed attempt is retried on later
+   update events within a bounded budget (see
+   `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS`).
 7. Registry file, schema (`{ version: 1, sessions }`), atomic tmp+rename write
    discipline, and stale-entry TTL (24h) are shared with the
    `opencode-cross-session-messaging` plugin; both writers coexist.
@@ -37,6 +39,7 @@ Licensed Apache-2.0 (see `LICENSE` and `NOTICE`).
 |---|---|---|
 | `SESSION_REGISTRY_SYNC_STATE_DIR` | Redirects registry, messages, and log to an alternate state dir (used by the tests) | unset: XDG/home layout above |
 | `SESSION_REGISTRY_SYNC_HEARTBEAT_MS` | Minimum gap (ms) between `updatedAt` heartbeats for live-but-unchanged sessions. Must be a plain base-10 integer >= 1 (no sign, decimal, or exponent). An invalid value fails plugin startup with a `ConfigError` naming the variable and the rejected value; unset or blank uses the default | `3600000` (1 hour) |
+| `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS` | Auto-title attempts per untitled session (one attempt per update event while the session has no name). A failed attempt is logged and retried on a later update event until this budget is spent; then `autotitle:exhausted` is logged once and the `autotitle-failed` condition is reported. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `3` |
 | `SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES` | Consecutive failed event-stream attempts tolerated before the stream is declared dead (so the plugin subscribes at most this value plus one times in a row). Must be a plain base-10 integer >= 0; `0` makes the first failure fatal. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `5` |
 | `SESSION_REGISTRY_SYNC_STREAM_RETRY_MS` | Base backoff (ms) between event-stream resubscribe attempts; failed attempt N waits N times this value. Must be a plain base-10 integer >= 0 (`0` resubscribes immediately). An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `1000` |
 | `SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS` | Health window (ms): the consecutive-failure counter resets only when the stream that just failed had stayed alive at least this long since its subscribe. A stream that delivers events but dies sooner keeps accumulating failures and is eventually declared dead instead of hot-looping. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `60000` |
@@ -75,7 +78,7 @@ allowlist; `prepublishOnly` gates a registry publish on a clean compile.
   cleanly ended event stream is resubscribed with backoff. Runtime failures
   never throw into the host: they are logged, and the conditions listed under
   "Failure visibility" are additionally reported loudly. An invalid
-  configuration value (the heartbeat or stream knobs) is the exception: it
+  configuration value (the heartbeat, stream or auto-title knobs) is the exception: it
   fails plugin startup with a `ConfigError`, and startup also fails with a
   plain `Error` when no state dir can be resolved (neither `XDG_STATE_HOME`
   nor `HOME` set). A corrupt or unreadable registry is never overwritten.
@@ -91,7 +94,9 @@ Runtime failures never throw into the host; an invalid configuration value
 (see the Configuration table) instead fails plugin startup with a
 `ConfigError`; startup also fails with a plain `Error` when no state dir can
 be resolved. These never fail silently: registry reads during event sync,
-`find_session` and the inbox; the event stream; and the diagnostic log. When one of them impairs sync or its diagnostics, the
+`find_session` and the inbox; the event stream; the diagnostic log; the host
+session lookup used to complete a registration; and auto-titling. When one of
+them impairs sync or its diagnostics, the
 plugin reports it through two operator-visible channels:
 
 1. One stderr line per transition (not per event):
@@ -114,6 +119,13 @@ directly to process stderr and logging continues.
 | `event-stream-dead` | The event subscription failed (error or clean end) more than `SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES` times in a row without a stream staying alive for `SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS`, or the event loop crashed unexpectedly; created/renamed/deleted sessions are no longer synced | Never; only a restart of the opencode session | Restart the opencode session; check the opencode server |
 | `registry-unreadable` | The registry file is corrupt (invalid JSON, wrong root, unknown schema version, `sessions` not an object) or cannot be read (for example a permission error or the path is a directory). The plugin never overwrites it | The next successful event sync, `find_session` lookup, or inbox registry read (the inbox reads the registry only while a request file is pending) | Inspect or repair the file, or remove it to start from an empty registry |
 | `log-sink-failed` | The diagnostic log (`session-registry-sync.log` in the state dir) cannot be written, so diagnostics are being lost | The next successful log append | Check permissions and free disk space of the state dir |
+| `session-describe-failed` | The host session lookup (`session.get`) failed while completing a registration for a session whose event lacked its title, directory or project id. The event is skipped (`sync:fail` with `error: SessionDescribeError`) and no entry is registered, so peers never see a hollow entry | The next session lookup that completes; the session itself registers on its next update event once the lookup works | Check the opencode server and the session id named in the detail |
+| `autotitle-failed` | A session could not be auto-titled within `SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS` attempts. It stays registered without a name and is unaddressable by `find_session` until it is renamed or the plugin restarts | The next successful auto-title of any session. A manual rename of the failed session does not clear it | Rename the session named in the detail, or restart the opencode session |
+
+The auto-title attempt counter is per session and in process memory: a
+successful auto-title deletes the session's counter, while an exhausted
+session's counter stays so the budget is not spent again; the counters are
+bounded by the number of sessions this plugin instance has seen.
 
 Details name the component, the failing path, the cause class or errno code
 and a remediation sentence. They never include file content or raw parser
@@ -123,9 +135,9 @@ control characters in paths are escaped (`\uXXXX`), so no error value can
 forge or split a stderr line or banner.
 
 Not yet covered by the loud channels (best-effort; a later change addresses
-them): registry write failures during event sync and auto-title or
-session-enrichment failures are logged only, and failures to list the inbox
-directory, read a request file or write a response file are not surfaced.
+them): registry write failures during event sync are logged only, and
+failures to list the inbox directory, read a request file or write a response
+file are not surfaced.
 
 ## Pipeline
 
@@ -179,6 +191,7 @@ Security gates:
 | `src/index.ts` | The plugin (single-source: all plugin logic lives in this one file) |
 | `tests/registry-sync.test.ts` | Registration and rename-trail behavior tests |
 | `tests/loud-failure.test.ts` | Loud-failure tests: corrupt/unreadable registry, event-stream death and recovery, log-sink failure, stream knobs |
+| `tests/title-enrichment-failures.test.ts` | Auto-title retry budget, `autotitle-failed` and `session-describe-failed` conditions, the auto-title knob |
 | `tests/name-lookup.test.ts` | `lookupByName` behavior tests (exact, case-insensitive, ambiguous, missing) |
 | `tests/check-tarball.test.ts` | Tarball policy tests (allowlist, missing required file, secret content) |
 | `tests/check-tarball-cli.test.ts` | End-to-end tarball gate tests (real `npm pack` via the CLI, plain and symlinked path) |

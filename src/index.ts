@@ -21,8 +21,12 @@
  *    (`session.get` / `session.update`), so the entry is addressable by name
  *    from birth. An existing non-empty title is never overwritten; a manual
  *    rename always wins over the derived title and is recorded in
- *    `renamedFrom`. Auto-title is attempted once per session per plugin
- *    instance (`titleAttempts`), so update events cannot storm the API.
+ *    `renamedFrom`. A failed auto-title is retried on later update events
+ *    within a bounded per-session budget (`titleAttempts` counts failed
+ *    attempts; SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS, default 3), so
+ *    update events cannot storm the API. A success deletes the counter; an
+ *    exhausted session's counter stays (the map is bounded by the sessions
+ *    this instance has seen) so the budget is not re-spent.
  * 7. Manual renames are the primary naming flow: the rename event itself is
  *    the authoritative name change; the trail is re-resolution support, not
  *    a second identity.
@@ -56,7 +60,7 @@
  * Failure discipline: runtime failures never throw into the host
  * (handleSessionEvent returns null and logs `sync:fail`; tool-level failures
  * return readable error strings). The one exception is configuration: an
- * invalid operator-supplied environment value (heartbeat or stream knobs)
+ * invalid operator-supplied environment value (heartbeat, stream or auto-title knobs)
  * fails plugin startup with a ConfigError; startup also fails, with a plain
  * Error, when no state dir can be resolved (neither XDG_STATE_HOME nor HOME
  * set). Conditions that impair sync or its diagnostics are also surfaced
@@ -70,16 +74,23 @@
  * opencode session restarts), `registry-unreadable` (the registry file is
  * corrupt or cannot be read during event sync, find_session or the inbox
  * read; the plugin never overwrites it; clears on the next successful
- * registry read) and `log-sink-failed` (the diagnostic log cannot be written;
- * clears on the next successful append). A dropped event stream is
+ * registry read), `log-sink-failed` (the diagnostic log cannot be written;
+ * clears on the next successful append), `session-describe-failed` (the host
+ * session lookup needed to complete a registration failed; the event is
+ * skipped and no hollow entry is registered; clears on the next lookup that
+ * completes) and `autotitle-failed` (a session could not be auto-titled within
+ * its attempt budget and is unaddressable by find_session until it is renamed
+ * or the plugin restarts; clears on the next successful auto-title of any
+ * session, a manual rename of the failed session does not clear it). A
+ * dropped event stream is
  * resubscribed with backoff before it is declared dead. If a loud channel
  * itself fails (a throwing stderr writer or log sink handler) a last-resort
  * `session-registry-sync: ERROR ...` line goes straight to process stderr.
  *
  * Not yet covered by the loud channels (best-effort, a later change
- * addresses them): registry write failures during event sync and auto-title
- * or session-enrichment failures are logged only; the inbox directory
- * listing, request-file read and response write failures are not surfaced.
+ * addresses them): registry write failures during event sync are logged only;
+ * the inbox directory listing, request-file read and response write failures
+ * are not surfaced.
  * Cause tokens and embedded paths in loud output are sanitized (allowlisted
  * tokens, escaped control characters) so no value can forge or split a line.
  */
@@ -143,6 +154,15 @@ const DEFAULT_STREAM_RETRY_MS = 1000
  */
 const DEFAULT_STREAM_HEALTHY_MS = 60_000
 
+/**
+ * Auto-title attempts per untitled session before the session is given up on
+ * (the `autotitle-failed` condition is reported). Override with
+ * SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS (integer >= 1; an invalid
+ * value fails plugin startup with a ConfigError).
+ */
+const DEFAULT_AUTOTITLE_MAX_ATTEMPTS = 3
+
+const AUTOTITLE_MAX_ATTEMPTS_VAR = "SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS"
 const STREAM_MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
 const STREAM_RETRY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_RETRY_MS"
 const STREAM_HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
@@ -236,6 +256,14 @@ export function streamRetryMs(env: NodeJS.ProcessEnv = process.env): number {
   return readIntegerEnv(env, STREAM_RETRY_MS_VAR, {
     defaultValue: DEFAULT_STREAM_RETRY_MS,
     min: 0,
+  })
+}
+
+/** Auto-title attempt budget; an invalid SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS throws ConfigError. */
+export function autoTitleMaxAttempts(env: NodeJS.ProcessEnv = process.env): number {
+  return readIntegerEnv(env, AUTOTITLE_MAX_ATTEMPTS_VAR, {
+    defaultValue: DEFAULT_AUTOTITLE_MAX_ATTEMPTS,
+    min: 1,
   })
 }
 
@@ -366,7 +394,12 @@ export interface SyncToolDefinition {
 // Sync health: the loud channels for conditions that impair sync or its diagnostics.
 // ---------------------------------------------------------------------------
 
-export type DegradedCode = "event-stream-dead" | "registry-unreadable" | "log-sink-failed"
+export type DegradedCode =
+  | "event-stream-dead"
+  | "registry-unreadable"
+  | "log-sink-failed"
+  | "session-describe-failed"
+  | "autotitle-failed"
 
 export interface DegradedCondition {
   code: DegradedCode
@@ -619,6 +652,59 @@ export class RegistryReadError extends Error {
   }
 }
 
+const SESSION_DESCRIBE_REMEDIATION =
+  "the host session lookup failed; the session registers on its next update event once the lookup works"
+
+/**
+ * The host session lookup needed to complete a registration failed. Carries
+ * the session id and an allowlisted cause token only: never the host's error
+ * message.
+ */
+export class SessionDescribeError extends Error {
+  readonly component = PLUGIN_ID
+  readonly sessionId: string
+  readonly cause: string
+  readonly remediation = SESSION_DESCRIBE_REMEDIATION
+
+  constructor(sessionId: string, hostError: unknown) {
+    const cause = errnoOrName(hostError)
+    super(
+      `${PLUGIN_ID}: cannot look up session ${escapeControl(sessionId)} in the host (${cause}). ${SESSION_DESCRIBE_REMEDIATION}`,
+    )
+    this.name = "SessionDescribeError"
+    this.sessionId = sessionId
+    this.cause = cause
+  }
+}
+
+const AUTOTITLE_REMEDIATION =
+  "the host could not set the session title; the claim is retried on later update events until the attempt budget is spent"
+
+/**
+ * One failed auto-title attempt. Carries the session id, the attempt number
+ * and an allowlisted cause token only: never the host's error message.
+ */
+export class AutoTitleError extends Error {
+  readonly component = PLUGIN_ID
+  readonly sessionId: string
+  readonly attempt: number
+  readonly maxAttempts: number
+  readonly cause: string
+  readonly remediation = AUTOTITLE_REMEDIATION
+
+  constructor(sessionId: string, attempt: number, maxAttempts: number, hostError: unknown) {
+    const cause = errnoOrName(hostError)
+    super(
+      `${PLUGIN_ID}: auto-title attempt ${attempt} of ${maxAttempts} failed for session ${escapeControl(sessionId)} (${cause}). ${AUTOTITLE_REMEDIATION}`,
+    )
+    this.name = "AutoTitleError"
+    this.sessionId = sessionId
+    this.attempt = attempt
+    this.maxAttempts = maxAttempts
+    this.cause = cause
+  }
+}
+
 /**
  * ENOENT -> empty registry; other read errors -> RegistryReadError; invalid
  * JSON / wrong shape -> RegistryCorruptError.
@@ -706,8 +792,10 @@ export interface SyncDeps extends HealthChannels {
     directory?: string
     projectId?: string
   }>
-  /** One auto-title attempt per session per plugin instance. */
-  titleAttempts?: Set<string>
+  /** Failed auto-title attempts per session (bounded by `titleMaxAttempts`). */
+  titleAttempts?: Map<string, number>
+  /** Auto-title attempt budget per session. */
+  titleMaxAttempts?: number
 }
 
 export interface SyncEventOutcome {
@@ -798,6 +886,15 @@ async function entryName(sessionId: string): Promise<string | undefined> {
   return typeof entry?.name === "string" && entry.name.length > 0 ? entry.name : undefined
 }
 
+/**
+ * Auto-title an untitled session within its bounded attempt budget
+ * (`titleAttempts` counts failed attempts per session; the map is bounded by
+ * the number of sessions seen by this instance). A failed claim is counted and
+ * logged and yields '' for this event so a later update event retries; the
+ * attempt that spends the budget logs `autotitle:exhausted` once and reports
+ * `autotitle-failed`. A successful claim drops the counter and clears the
+ * condition; an exhausted entry stays so the budget is not re-spent.
+ */
 async function resolveUntitledName(
   extracted: ExtractedSessionEvent,
   deps: SyncDeps,
@@ -805,23 +902,48 @@ async function resolveUntitledName(
   const attempts = deps.titleAttempts
   const claim = deps.claimSessionTitle
   if (!attempts || !claim) return ""
-  if (attempts.has(extracted.sessionId)) return ""
-  attempts.add(extracted.sessionId)
-  const candidate = deriveAutoTitle(extracted.directory, extracted.sessionId)
+  const maxAttempts = deps.titleMaxAttempts
+  if (maxAttempts === undefined) {
+    throw new Error(`${PLUGIN_ID}: titleAttempts is set without titleMaxAttempts (internal wiring error)`)
+  }
+  const sessionId = extracted.sessionId
+  const spent = attempts.get(sessionId) ?? 0
+  if (spent >= maxAttempts) return ""
+  const attempt = spent + 1
+  const candidate = deriveAutoTitle(extracted.directory, sessionId)
   try {
-    const effective = await claim(extracted.sessionId, candidate)
-    deps.log("autotitle:ok", { sessionId: extracted.sessionId, title: effective })
+    const effective = await claim(sessionId, candidate)
+    attempts.delete(sessionId)
+    deps.health.clear("autotitle-failed")
+    deps.log("autotitle:ok", { sessionId, title: effective })
     return effective
   } catch (err: unknown) {
+    attempts.set(sessionId, attempt)
     deps.log("autotitle:fail", {
-      sessionId: extracted.sessionId,
+      sessionId,
       title: candidate,
-      error: err instanceof Error ? err.message : String(err),
+      attempt,
+      ...errorFields(new AutoTitleError(sessionId, attempt, maxAttempts, err)),
     })
+    if (attempt >= maxAttempts) {
+      deps.log("autotitle:exhausted", { sessionId, attempts: attempt })
+      reportDegraded(
+        deps,
+        "autotitle-failed",
+        `${PLUGIN_ID}: session "${escapeControl(sessionId)}" could not be auto-titled after ${attempt} attempts ` +
+          "and is unaddressable by find_session until it is renamed or the plugin restarts.",
+      )
+    }
     return ""
   }
 }
 
+/**
+ * Fill missing title/directory/projectId from the live session. A lookup
+ * failure throws SessionDescribeError so the event fails instead of
+ * registering a hollow entry; a lookup that completes clears the
+ * `session-describe-failed` condition.
+ */
 async function enrichFromLiveSession(
   extracted: ExtractedSessionEvent,
   deps: SyncDeps,
@@ -833,21 +955,18 @@ async function enrichFromLiveSession(
     extracted.directory.length === 0 ||
     extracted.projectId.length === 0
   if (!missingFields) return extracted
+  let info: Awaited<ReturnType<typeof describe>>
   try {
-    const info = await describe(extracted.sessionId)
-    return {
-      ...extracted,
-      title: extracted.title.length > 0 ? extracted.title : (info.title?.trim() ?? ""),
-      directory:
-        extracted.directory.length > 0 ? extracted.directory : (info.directory ?? ""),
-      projectId: extracted.projectId.length > 0 ? extracted.projectId : (info.projectId ?? ""),
-    }
+    info = await describe(extracted.sessionId)
   } catch (err: unknown) {
-    deps.log("describe:fail", {
-      sessionId: extracted.sessionId,
-      error: err instanceof Error ? err.message : String(err),
-    })
-    return extracted
+    throw new SessionDescribeError(extracted.sessionId, err)
+  }
+  deps.health.clear("session-describe-failed")
+  return {
+    ...extracted,
+    title: extracted.title.length > 0 ? extracted.title : (info.title?.trim() ?? ""),
+    directory: extracted.directory.length > 0 ? extracted.directory : (info.directory ?? ""),
+    projectId: extracted.projectId.length > 0 ? extracted.projectId : (info.projectId ?? ""),
   }
 }
 
@@ -999,6 +1118,9 @@ export async function handleSessionEvent(
     if (err instanceof RegistryCorruptError || err instanceof RegistryReadError) {
       reportDegraded(deps, "registry-unreadable", err.message)
     }
+    if (err instanceof SessionDescribeError) {
+      reportDegraded(deps, "session-describe-failed", err.message)
+    }
     return null
   }
 }
@@ -1034,6 +1156,26 @@ function errorFields(err: unknown): Record<string, unknown> {
       component: err.component,
       path: err.path,
       code: err.code,
+      remediation: err.remediation,
+    }
+  }
+  if (err instanceof SessionDescribeError) {
+    return {
+      error: err.name,
+      component: err.component,
+      sessionId: err.sessionId,
+      cause: err.cause,
+      remediation: err.remediation,
+    }
+  }
+  if (err instanceof AutoTitleError) {
+    return {
+      error: err.name,
+      component: err.component,
+      sessionId: err.sessionId,
+      attempt: err.attempt,
+      maxAttempts: err.maxAttempts,
+      cause: err.cause,
       remediation: err.remediation,
     }
   }
@@ -1514,11 +1656,13 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
     retryMs: streamRetryMs(env),
     healthyMs: streamHealthyMs(env),
   }
-  const titleAttempts = new Set<string>()
+  const titleMaxAttempts = autoTitleMaxAttempts(env)
+  const titleAttempts = new Map<string, number>()
   const sessionGet = ctx.session.get
   const sessionUpdate = ctx.session.update
   if (typeof sessionGet === "function" && typeof sessionUpdate === "function") {
     deps.titleAttempts = titleAttempts
+    deps.titleMaxAttempts = titleMaxAttempts
     deps.claimSessionTitle = async (sessionId, candidate) => {
       const info = (await sessionGet.call(ctx.session, { sessionID: sessionId })) as
         | { title?: unknown }

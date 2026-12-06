@@ -1212,7 +1212,7 @@ describe("an unreadable registry stops the event before title claiming or sessio
           describes += 1
           return { title: "from-live", directory: "/d", projectId: "p" }
         }
-        deps.titleAttempts = new Set<string>()
+        deps.titleAttempts = new Map<string, number>()
 
         const outcome = await handleSessionEvent(kind.event, deps)
 
