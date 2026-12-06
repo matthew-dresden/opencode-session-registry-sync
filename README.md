@@ -36,7 +36,7 @@ Licensed Apache-2.0 (see `LICENSE` and `NOTICE`).
 | Variable | Meaning | Default |
 |---|---|---|
 | `SESSION_REGISTRY_SYNC_STATE_DIR` | Redirects registry, messages, and log to an alternate state dir (used by the tests) | unset: XDG/home layout above |
-| `SESSION_REGISTRY_SYNC_HEARTBEAT_MS` | Minimum gap between `updatedAt` heartbeats for live-but-unchanged sessions | `3600000` (1 hour) |
+| `SESSION_REGISTRY_SYNC_HEARTBEAT_MS` | Minimum gap (ms) between `updatedAt` heartbeats for live-but-unchanged sessions. Must be a plain base-10 integer >= 1 (no sign, decimal, or exponent). An invalid value fails plugin startup with a `ConfigError` naming the variable and the rejected value; unset or blank uses the default | `3600000` (1 hour) |
 
 ## Install / pin usage
 

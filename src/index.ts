@@ -89,7 +89,8 @@ const RESPONSE_POLL_MS = 500
 /**
  * Minimum gap between `updatedAt` heartbeats for live-but-unchanged
  * sessions, so long-running sessions do not drift past the 24h stale
- * cutoff. Override with SESSION_REGISTRY_SYNC_HEARTBEAT_MS.
+ * cutoff. Override with SESSION_REGISTRY_SYNC_HEARTBEAT_MS (integer >= 1;
+ * an invalid value fails plugin startup with a ConfigError).
  */
 const DEFAULT_HEARTBEAT_MS = 60 * 60 * 1000
 
@@ -107,9 +108,66 @@ export function deriveAutoTitle(directory: string, sessionId: string): string {
   return `${base.length > 0 ? base : "session"}-${idShort}`
 }
 
-function heartbeatMs(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = Number(env.SESSION_REGISTRY_SYNC_HEARTBEAT_MS)
-  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_HEARTBEAT_MS
+/** Component name stamped on every typed error this plugin raises. */
+const COMPONENT = "session-registry-sync"
+
+/**
+ * Typed configuration failure: an operator-supplied environment value is
+ * invalid. Carries the component, the variable name, the rejected raw value
+ * (non-secret numeric config only; never use this for secrets) and a
+ * remediation sentence. The message always embeds all of them.
+ */
+export class ConfigError extends Error {
+  readonly component = COMPONENT
+  readonly variable: string
+  readonly value: string
+  readonly remediation: string
+
+  constructor(variable: string, value: string, remediation: string) {
+    super(
+      `${COMPONENT}: invalid configuration ${variable}=${JSON.stringify(value)}. ${remediation}`,
+    )
+    this.name = "ConfigError"
+    this.variable = variable
+    this.value = value
+    this.remediation = remediation
+  }
+}
+
+/**
+ * Shared reader for integer environment knobs (reuse it for every numeric
+ * knob so validation stays uniform).
+ *
+ * - Unset, empty or whitespace-only: returns `defaultValue` (the caller's
+ *   named constant).
+ * - Otherwise the value, trimmed of surrounding whitespace, must be a plain
+ *   base-10 non-negative integer (digits only: no sign, decimal point,
+ *   exponent, separators, "NaN"/"Infinity") within the safe-integer range and
+ *   >= `min`; anything else throws ConfigError. There is no silent fallback.
+ */
+export function readIntegerEnv(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  options: { defaultValue: number; min: number },
+): number {
+  const raw = env[name]
+  if (raw === undefined || raw.trim().length === 0) return options.defaultValue
+  const remediation = `Unset ${name} to use the default (${options.defaultValue}) or set it to an integer >= ${options.min}.`
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) throw new ConfigError(name, raw, remediation)
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < options.min) {
+    throw new ConfigError(name, raw, remediation)
+  }
+  return parsed
+}
+
+/** Heartbeat gap; an invalid SESSION_REGISTRY_SYNC_HEARTBEAT_MS throws ConfigError. */
+export function heartbeatMs(env: NodeJS.ProcessEnv = process.env): number {
+  return readIntegerEnv(env, "SESSION_REGISTRY_SYNC_HEARTBEAT_MS", {
+    defaultValue: DEFAULT_HEARTBEAT_MS,
+    min: 1,
+  })
 }
 
 /**
