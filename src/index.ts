@@ -93,18 +93,18 @@
  * judged (an invalid file that gains a response stays tracked until it
  * leaves the directory, so it keeps the invalid streak open). Every other
  * entry is lstat'ed. An entry the lstat identifies as not a regular file
- * (FIFO, socket, device, directory, symlink) or as larger than
+ * (for example a FIFO, directory or symlink) or as larger than
  * SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES is invalid ('not a regular
  * file' / 'too large') and is never opened. Any other entry is opened with
  * O_NONBLOCK|O_NOFOLLOW (a FIFO swapped in after the lstat cannot block the
  * open; a symlink raced in fails with ELOOP and is 'unreadable'), re-checked
- * with fstat, and read for at most min(fstat size, cap) + 1 bytes: a file
- * whose fstat size is over the cap, or whose content read exceeds the cap, is
- * 'too large'. Growth after the fstat of a file below the cap is not
- * detected as 'too large'; the bytes read are judged as read (a truncated
- * prefix is judged 'invalid JSON' or as a request). A request file that is
- * invalid (torn, not a JSON object, missing toSessionId or question, not a
- * regular file, too large) is deliberately log-only: `inbox:request-invalid`
+ * with fstat, and read for at most min(fstat size, cap) + 1 bytes: content
+ * read that exceeds the cap is 'too large'. The fstat size only bounds the
+ * read: growth after the fstat of a file below the cap is not detected as
+ * 'too large'; the bytes read are judged as read (a truncated prefix is
+ * judged 'invalid JSON'). A request file that is invalid (torn, not a JSON
+ * object, missing toSessionId or question, not a regular file, too large) is
+ * deliberately log-only: `inbox:request-invalid`
  * once per file signature (the lstat's size + mtime), no content, no stderr,
  * no condition, no response file; the messages dir is shared by every
  * session on the host, so the writer of the file owns the fix. Such a file
@@ -1660,12 +1660,11 @@ export function startInbox(
    * opened handle. The entry may have been swapped in or changed after the
    * lstat, so the open is O_NONBLOCK|O_NOFOLLOW (a FIFO cannot block it, a
    * symlink is not followed: ELOOP) and the handle is re-checked with fstat
-   * (not a regular file is rejected). There is no separate fstat size check:
-   * a file whose fstat size is over the cap, or whose content read exceeds
-   * the cap, is `too large`. Growth after the fstat of a file below the cap
-   * is not detected as `too large`: the bytes read are judged as read. An
-   * error from open, fstat, read or close propagates to readRequest, which
-   * treats it as `unreadable`.
+   * (not a regular file is rejected). Content read that exceeds the cap is
+   * `too large`. The fstat size only bounds the read: growth after the fstat
+   * of a file below the cap is not detected as `too large`; the bytes read
+   * are judged as read. An error from open, fstat, read or close propagates
+   * to readRequest, which treats it as `unreadable`.
    */
   const readBounded = async (path: string): Promise<{ raw: string } | { causeClass: InvalidRequestCause }> => {
     const handle = await fs.open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)

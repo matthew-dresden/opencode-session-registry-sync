@@ -41,7 +41,7 @@ Licensed Apache-2.0 (see `LICENSE` and `NOTICE`).
 | `SESSION_REGISTRY_SYNC_STREAM_RETRY_MS` | Base backoff (ms) between event-stream resubscribe attempts; failed attempt N waits N times this value. Must be a plain base-10 integer >= 0 (`0` resubscribes immediately). An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `1000` |
 | `SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS` | Health window (ms): the consecutive-failure counter resets only when the stream that just failed had stayed alive at least this long since its subscribe. A stream that delivers events but dies sooner keeps accumulating failures and is eventually declared dead instead of hot-looping. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `60000` |
 | `SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX` | Most `inbox:request-invalid` log lines one watcher writes per invalid streak (a streak lasts while at least one invalid request file is tracked). The first overflow logs one `inbox:request-invalid-suppressed` line, the rest are only counted, and the end of the streak logs one `inbox:request-invalid-streak-end` line with the `logged` and `suppressed` counts. The cap is per streak, not cumulative; it bounds growth of the shared log from a broken or hostile writer within a streak; log rotation is deliberately not the plugin's job. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `20` |
-| `SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES` | Largest inbox request file (bytes) the watcher reads. A file the `lstat` sees as larger is invalid (`too large`) and is never opened. An opened file is read for at most `min(fstat size, this value) + 1` bytes and is `too large` if its `fstat` size is over this value or the content read exceeds it; growth after the `fstat` of a file below this value is not detected as `too large` (the bytes read are judged as read). Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `1048576` (1 MiB) |
+| `SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES` | Largest inbox request file (bytes) the watcher reads. A file the `lstat` sees as larger is invalid (`too large`) and is never opened. An opened file is read for at most `min(fstat size, this value) + 1` bytes and is `too large` if the content read exceeds this value; growth after the `fstat` of a file below this value is not detected as `too large` (the bytes read are judged as read). Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `1048576` (1 MiB) |
 
 ## Install / pin usage
 
@@ -116,7 +116,7 @@ directly to process stderr and logging continues.
 | Code | Meaning | Clears when | Operator action |
 |---|---|---|---|
 | `event-stream-dead` | The event subscription failed (error or clean end) more than `SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES` times in a row without a stream staying alive for `SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS`, or the event loop crashed unexpectedly; created/renamed/deleted sessions are no longer synced | Never; only a restart of the opencode session | Restart the opencode session; check the opencode server |
-| `registry-unreadable` | The registry file is corrupt (invalid JSON, wrong root, unknown schema version, `sessions` not an object) or cannot be read (for example a permission error or the path is a directory). The plugin never overwrites it | The next successful event sync, `find_session` lookup, or inbox registry read (the inbox reads the registry only for a valid request file that is not skipped as being asked, waiting for a write retry, abandoned or already answered) | Inspect or repair the file, or remove it to start from an empty registry |
+| `registry-unreadable` | The registry file is corrupt (invalid JSON, wrong root, unknown schema version, `sessions` not an object) or cannot be read (for example a permission error or the path is a directory). The plugin never overwrites it | The next successful event sync, `find_session` lookup, or inbox registry read | Inspect or repair the file, or remove it to start from an empty registry |
 | `log-sink-failed` | The diagnostic log (`session-registry-sync.log` in the state dir) cannot be written, so diagnostics are being lost | The next successful log append | Check permissions and free disk space of the state dir |
 | `inbox-unreadable` | The inbox messages dir (`messages` in the state dir) cannot be listed for a reason other than not existing yet (for example the path is a file, or a permission error), so `ask_session` requests are not delivered. A missing dir (ENOENT) is the normal not-yet-created state: no log, no condition. Logged once per failure streak as `inbox:readdir-fail` | The next successful listing of the messages dir (a missing dir counts) | Check that the path is a directory and its permissions |
 | `inbox-response-write-failed` | The answer to an `ask_session` request could not be written (`<requestId>.res.json` in the messages dir). `inbox:response-write-fail` is logged once per failed answer (request id); the DEGRADED stderr line and the condition are once per transition. The answer is kept in memory and retried on each poll tick (about once a second) until it is written or 5 minutes (the request timeout, after which the asker has given up) have passed since the first failed write; the target session is not asked a second time while the answer is pending. At the deadline the answer is dropped: `inbox:response-dropped` is logged and one `session-registry-sync: ERROR inbox response for request <id> dropped ...` stderr line is written. After a drop the request id is remembered and the request is NOT asked again while its `.req.json` remains in the messages dir; that memory is cleared when the file is removed (a re-created request with the same id is a new request) | The next successful response write, unless another response write is still pending (it clears only when no failed write remains). Dropping an answer does not clear it | Check permissions and free disk space of the messages dir and remove anything blocking the response file path |
@@ -140,17 +140,17 @@ listing: such an entry is never `lstat`ed, opened or judged. (An invalid file
 that gains a response next to it is therefore never judged again, but it stays
 tracked until it leaves the directory and so keeps the invalid streak open.)
 Every other entry is `lstat`ed. An entry the `lstat` identifies as not a
-regular file (a FIFO, socket, device, directory or symlink) or as over the size
+regular file (for example a FIFO, directory or symlink) or as over the size
 cap is invalid and is never opened. Any other entry is opened non-blocking
 without following symlinks (`O_NONBLOCK|O_NOFOLLOW`): a FIFO swapped in after
 the `lstat` cannot block the open, and a symlink raced in fails with ELOOP and
 is logged as `unreadable`. The open handle is re-checked with `fstat` (an entry
 that is not a regular file is rejected) and read for at most
-`min(fstat size, cap) + 1` bytes: a file whose `fstat` size is over the cap, or
-whose content read exceeds the cap, is `too large`. Growth after the `fstat` of
+`min(fstat size, cap) + 1` bytes: content read that exceeds the cap is
+`too large`. The `fstat` size only bounds the read: growth after the `fstat` of
 a file below the cap is not detected as `too large`; the bytes read (at most
 the `fstat` size plus one) are judged as read, so a truncated prefix is judged
-`invalid JSON` or as a request.
+`invalid JSON`.
 
 A file invalid for any of these reasons is logged once per file
 signature (the `lstat` size plus mtime) as `inbox:request-invalid` with the
