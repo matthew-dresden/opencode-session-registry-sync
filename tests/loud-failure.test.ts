@@ -1204,22 +1204,26 @@ describe("an unreadable registry stops the event before title claiming or sessio
         const { deps, stderr, health } = makeHarness()
         let claims = 0
         let describes = 0
-        deps.claimSessionTitle = async (_id, candidate) => {
-          claims += 1
-          return candidate
-        }
         deps.describeSession = async () => {
           describes += 1
           return { title: "from-live", directory: "/d", projectId: "p" }
         }
-        deps.titleAttempts = new Map<string, number>()
+        const attempts = new Map<string, number>()
+        deps.autoTitle = {
+          attempts,
+          maxAttempts: 3,
+          claim: async (_id, candidate) => {
+            claims += 1
+            return candidate
+          },
+        }
 
         const outcome = await handleSessionEvent(kind.event, deps)
 
         assert.equal(outcome, null)
         assert.equal(describes, 0, "describeSession must not run against an unreadable registry")
-        assert.equal(claims, 0, "claimSessionTitle must not run against an unreadable registry")
-        assert.equal(deps.titleAttempts.size, 0)
+        assert.equal(claims, 0, "the auto-title claim must not run against an unreadable registry")
+        assert.equal(attempts.size, 0)
         assert.deepEqual(codes(health), ["registry-unreadable"])
         assert.equal(stderr.length, 1)
       })

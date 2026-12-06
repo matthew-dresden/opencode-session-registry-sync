@@ -21,12 +21,17 @@
  *    (`session.get` / `session.update`), so the entry is addressable by name
  *    from birth. An existing non-empty title is never overwritten; a manual
  *    rename always wins over the derived title and is recorded in
- *    `renamedFrom`. A failed auto-title is retried on later update events
- *    within a bounded per-session budget (`titleAttempts` counts failed
- *    attempts; SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS, default 3), so
- *    update events cannot storm the API. A success deletes the counter; an
- *    exhausted session's counter stays (the map is bounded by the sessions
- *    this instance has seen) so the budget is not re-spent.
+ *    `renamedFrom`. Attempts are made on session.created and on
+ *    session.updated/renamed events while the session has no name (the first
+ *    attempt usually happens at creation). A failed attempt is retried on
+ *    later such events within a bounded per-session budget
+ *    (`autoTitle.attempts` counts failed attempts across both event kinds;
+ *    SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS, default 3), so events
+ *    cannot storm the API. A counter is removed on success, on session
+ *    deletion and when the session is found already named; an exhausted
+ *    session's counter is kept so the budget is not re-spent, and any counter
+ *    otherwise lives until process exit (the map holds at most one small
+ *    entry per session this instance has seen).
  * 7. Manual renames are the primary naming flow: the rename event itself is
  *    the authoritative name change; the trail is re-resolution support, not
  *    a second identity.
@@ -76,13 +81,21 @@
  * read; the plugin never overwrites it; clears on the next successful
  * registry read), `log-sink-failed` (the diagnostic log cannot be written;
  * clears on the next successful append), `session-describe-failed` (the host
- * session lookup needed to complete a registration failed; the event is
- * skipped and no hollow entry is registered; clears on the next lookup that
- * completes) and `autotitle-failed` (a session could not be auto-titled within
+ * session lookup failed for a NEW session whose event lacks directory or
+ * projectId, so its registration was skipped instead of creating a hollow
+ * entry) and `autotitle-failed` (a session could not be auto-titled within
  * its attempt budget and is unaddressable by find_session until it is renamed
- * or the plugin restarts; clears on the next successful auto-title of any
- * session, a manual rename of the failed session does not clear it). A
- * dropped event stream is
+ * or the plugin restarts). Both are per-session: SyncHealth keeps the set of
+ * sessions behind each, a session leaves its set when its lookup completes,
+ * it is auto-titled or renamed with a title (or found named), or it is
+ * deleted, and the condition clears only when its set is empty, so one
+ * session recovering never masks another. Their details are generic and carry
+ * no session id (the `autotitle:exhausted` and `sync:fail` log lines do, as
+ * allowlisted tokens capped at 64 chars, else a fixed placeholder). A lookup
+ * failure that does not skip a registration (the session already has an
+ * entry, or the event carries directory and projectId) is logged once per
+ * session as `describe:lookup-failed` and the event proceeds with its own
+ * fields, so a title-bearing update is never lost. A dropped event stream is
  * resubscribed with backoff before it is declared dead. If a loud channel
  * itself fails (a throwing stderr writer or log sink handler) a last-resort
  * `session-registry-sync: ERROR ...` line goes straight to process stderr.
@@ -409,13 +422,36 @@ export interface DegradedCondition {
   detail: string
 }
 
+const DEGRADED_CODES: ReadonlySet<string> = new Set<DegradedCode>([
+  "event-stream-dead",
+  "registry-unreadable",
+  "log-sink-failed",
+  "session-describe-failed",
+  "autotitle-failed",
+])
+
+/**
+ * Per-session membership sets. The two per-session conditions use the
+ * condition code as their scope (the set holds the sessions that keep the
+ * condition active); `describe-lookup-logged` only de-duplicates the
+ * lookup-failure log line per session and never raises a condition.
+ */
+type SubjectScope = DegradedCode | "describe-lookup-logged"
+
 /**
  * In-process registry of active degraded conditions. `report` is idempotent
  * per code and returns true only when the condition newly becomes degraded,
  * so callers emit exactly one stderr line per transition.
+ *
+ * Per-session conditions also keep a set of the sessions behind them
+ * (`addSubject`); `removeSubject` and `forgetSession` clear such a condition
+ * only when its set becomes empty, so one session recovering never masks
+ * another that is still failing. The sets hold session ids only and are
+ * pruned as sessions recover, are renamed with a title, or are deleted.
  */
 export class SyncHealth {
   private readonly active = new Map<DegradedCode, { since: number; detail: string }>()
+  private readonly subjects = new Map<SubjectScope, Set<string>>()
 
   report(code: DegradedCode, detail: string): boolean {
     if (this.active.has(code)) return false
@@ -425,6 +461,30 @@ export class SyncHealth {
 
   clear(code: DegradedCode): void {
     this.active.delete(code)
+    this.subjects.delete(code)
+  }
+
+  /** Adds a session to a scope's set; true when it was not a member before. */
+  addSubject(scope: SubjectScope, sessionId: string): boolean {
+    const members = this.subjects.get(scope) ?? new Set<string>()
+    const added = !members.has(sessionId)
+    members.add(sessionId)
+    this.subjects.set(scope, members)
+    return added
+  }
+
+  /** Removes a session from a scope's set; an emptied set clears its condition. */
+  removeSubject(scope: SubjectScope, sessionId: string): void {
+    const members = this.subjects.get(scope)
+    if (!members?.delete(sessionId)) return
+    if (members.size > 0) return
+    this.subjects.delete(scope)
+    if (DEGRADED_CODES.has(scope)) this.active.delete(scope as DegradedCode)
+  }
+
+  /** Removes a session from every scope (recovered, renamed with a title, or deleted). */
+  forgetSession(sessionId: string): void {
+    for (const scope of [...this.subjects.keys()]) this.removeSubject(scope, sessionId)
   }
 
   snapshot(): DegradedCondition[] {
@@ -455,6 +515,18 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g
 /** Allowlisted cause token, or `unknown`. */
 function causeToken(raw: unknown): string {
   return typeof raw === "string" && CAUSE_TOKEN_PATTERN.test(raw) ? raw : UNKNOWN_CAUSE_TOKEN
+}
+
+const SESSION_ID_PLACEHOLDER = "invalid-session-id"
+
+/**
+ * Host-controlled session id as it may appear in typed errors, log fields and
+ * loud output: the allowlisted token (at most 64 chars of `[A-Za-z0-9_.-]`)
+ * or a fixed placeholder, so an id can neither be unbounded nor carry quotes,
+ * control characters or anything that could forge a line.
+ */
+function sessionToken(raw: unknown): string {
+  return typeof raw === "string" && CAUSE_TOKEN_PATTERN.test(raw) ? raw : SESSION_ID_PLACEHOLDER
 }
 
 /** Escape control characters as \uXXXX so the text stays on one line. */
@@ -653,7 +725,7 @@ export class RegistryReadError extends Error {
 }
 
 const SESSION_DESCRIBE_REMEDIATION =
-  "the host session lookup failed; the session registers on its next update event once the lookup works"
+  "the host session lookup failed; a registration that needed it is skipped and the session registers on its next update event once the lookup works"
 
 /**
  * The host session lookup needed to complete a registration failed. Carries
@@ -662,23 +734,25 @@ const SESSION_DESCRIBE_REMEDIATION =
  */
 export class SessionDescribeError extends Error {
   readonly component = PLUGIN_ID
+  /** Allowlisted session id token (see sessionToken). */
   readonly sessionId: string
   readonly cause: string
   readonly remediation = SESSION_DESCRIBE_REMEDIATION
 
   constructor(sessionId: string, hostError: unknown) {
     const cause = errnoOrName(hostError)
+    const token = sessionToken(sessionId)
     super(
-      `${PLUGIN_ID}: cannot look up session ${escapeControl(sessionId)} in the host (${cause}). ${SESSION_DESCRIBE_REMEDIATION}`,
+      `${PLUGIN_ID}: cannot look up session ${token} in the host (${cause}). ${SESSION_DESCRIBE_REMEDIATION}`,
     )
     this.name = "SessionDescribeError"
-    this.sessionId = sessionId
+    this.sessionId = token
     this.cause = cause
   }
 }
 
 const AUTOTITLE_REMEDIATION =
-  "the host could not set the session title; the claim is retried on later update events until the attempt budget is spent"
+  "the host could not set the session title; the claim is retried on later created or updated events while the session has no name, until the attempt budget is spent"
 
 /**
  * One failed auto-title attempt. Carries the session id, the attempt number
@@ -686,6 +760,7 @@ const AUTOTITLE_REMEDIATION =
  */
 export class AutoTitleError extends Error {
   readonly component = PLUGIN_ID
+  /** Allowlisted session id token (see sessionToken). */
   readonly sessionId: string
   readonly attempt: number
   readonly maxAttempts: number
@@ -694,11 +769,12 @@ export class AutoTitleError extends Error {
 
   constructor(sessionId: string, attempt: number, maxAttempts: number, hostError: unknown) {
     const cause = errnoOrName(hostError)
+    const token = sessionToken(sessionId)
     super(
-      `${PLUGIN_ID}: auto-title attempt ${attempt} of ${maxAttempts} failed for session ${escapeControl(sessionId)} (${cause}). ${AUTOTITLE_REMEDIATION}`,
+      `${PLUGIN_ID}: auto-title attempt ${attempt} of ${maxAttempts} failed for session ${token} (${cause}). ${AUTOTITLE_REMEDIATION}`,
     )
     this.name = "AutoTitleError"
-    this.sessionId = sessionId
+    this.sessionId = token
     this.attempt = attempt
     this.maxAttempts = maxAttempts
     this.cause = cause
@@ -770,18 +846,33 @@ function mutate(mutator: (file: Registry) => Promise<Registry | undefined>): Pro
 // Event -> registry sync core (exported for the isolated validation harness).
 // ---------------------------------------------------------------------------
 
+/**
+ * Auto-title wiring. The failed-attempt counters, the attempt budget and the
+ * claim function only make sense together, so they travel as one object: a
+ * SyncDeps either has all of them or none (the pure-core harness and hosts
+ * without session.get/update).
+ */
+export interface AutoTitleDeps {
+  /** Failed attempts per session id. */
+  attempts: Map<string, number>
+  /** Attempt budget per session (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS). */
+  maxAttempts: number
+  /**
+   * Claim an addressable title for an untitled session: returns the session's
+   * authoritative title if it already has one, otherwise sets `candidate` at
+   * the opencode level and returns it. Installed by setup() from the plugin
+   * context.
+   */
+  claim: (sessionId: string, candidate: string) => Promise<string>
+}
+
 export interface SyncDeps extends HealthChannels {
   daemonId: string
   deviceName: string
   log: LogFn
   heartbeat: number
-  /**
-   * Claim an addressable title for an untitled session: returns the session's
-   * authoritative title if it already has one, otherwise sets `candidate` at
-   * the opencode level and returns it. Installed by setup() from the plugin
-   * context; absent in the pure-core validation harness.
-   */
-  claimSessionTitle?: (sessionId: string, candidate: string) => Promise<string>
+  /** Auto-title wiring; absent in the pure-core validation harness and on hosts without session.get/update. */
+  autoTitle?: AutoTitleDeps
   /**
    * Authoritative session info for the registration path: wire events may be
    * partial (session.renamed carries only sessionID+title), so registration
@@ -792,10 +883,6 @@ export interface SyncDeps extends HealthChannels {
     directory?: string
     projectId?: string
   }>
-  /** Failed auto-title attempts per session (bounded by `titleMaxAttempts`). */
-  titleAttempts?: Map<string, number>
-  /** Auto-title attempt budget per session. */
-  titleMaxAttempts?: number
 }
 
 export interface SyncEventOutcome {
@@ -876,77 +963,100 @@ function mergedEntry(
 }
 
 /**
- * Current registry name for a session. Registry read failures propagate (a
+ * Current registry entry for a session. Registry read failures propagate (a
  * missing file is already an empty registry), so an unreadable registry
  * stops the event before any title claiming or session enrichment runs.
  */
-async function entryName(sessionId: string): Promise<string | undefined> {
+async function existingEntry(sessionId: string): Promise<RegistryEntry | undefined> {
   const file = await readRegistry()
-  const entry = file.sessions[sessionId]
-  return typeof entry?.name === "string" && entry.name.length > 0 ? entry.name : undefined
+  return file.sessions[sessionId]
+}
+
+function hasName(entry: RegistryEntry | undefined): boolean {
+  return typeof entry?.name === "string" && entry.name.length > 0
 }
 
 /**
+ * Drop everything the per-session failure bookkeeping holds for a session:
+ * its auto-title attempt counter and its memberships in the per-session
+ * condition sets (a condition clears when its set becomes empty). Called when
+ * the session is deleted, is found named, or ends an event with a title.
+ */
+function forgetSession(deps: SyncDeps, sessionId: string): void {
+  deps.autoTitle?.attempts.delete(sessionId)
+  deps.health.forgetSession(sessionId)
+}
+
+const AUTOTITLE_FAILED_DETAIL =
+  `${PLUGIN_ID}: one or more sessions could not be auto-titled within the attempt budget and are ` +
+  "unaddressable by find_session until each is renamed or the plugin restarts; " +
+  "the autotitle:exhausted log lines carry the session ids."
+
+const SESSION_DESCRIBE_FAILED_DETAIL =
+  `${PLUGIN_ID}: the host session lookup failed for one or more sessions, so their registration was skipped; ` +
+  "each registers on its next update event once the lookup works; " +
+  "the sync:fail log lines (error SessionDescribeError) carry the session ids."
+
+/**
  * Auto-title an untitled session within its bounded attempt budget
- * (`titleAttempts` counts failed attempts per session; the map is bounded by
- * the number of sessions seen by this instance). A failed claim is counted and
- * logged and yields '' for this event so a later update event retries; the
- * attempt that spends the budget logs `autotitle:exhausted` once and reports
- * `autotitle-failed`. A successful claim drops the counter and clears the
- * condition; an exhausted entry stays so the budget is not re-spent.
+ * (`autoTitle.attempts` counts failed attempts per session; an entry is
+ * removed on success, on deletion and when the session is found named, and is
+ * otherwise retained until process exit). A failed claim is counted and
+ * logged and yields '' for this event so a later created or updated event
+ * retries; the attempt that spends the budget logs `autotitle:exhausted`
+ * once and adds the session to the `autotitle-failed` set. A successful
+ * claim forgets the session; an exhausted session's counter stays so the
+ * budget is not re-spent.
  */
 async function resolveUntitledName(
   extracted: ExtractedSessionEvent,
   deps: SyncDeps,
 ): Promise<string> {
-  const attempts = deps.titleAttempts
-  const claim = deps.claimSessionTitle
-  if (!attempts || !claim) return ""
-  const maxAttempts = deps.titleMaxAttempts
-  if (maxAttempts === undefined) {
-    throw new Error(`${PLUGIN_ID}: titleAttempts is set without titleMaxAttempts (internal wiring error)`)
-  }
+  if (!deps.autoTitle) return ""
+  const { attempts, maxAttempts, claim } = deps.autoTitle
   const sessionId = extracted.sessionId
+  const token = sessionToken(sessionId)
   const spent = attempts.get(sessionId) ?? 0
   if (spent >= maxAttempts) return ""
   const attempt = spent + 1
   const candidate = deriveAutoTitle(extracted.directory, sessionId)
   try {
     const effective = await claim(sessionId, candidate)
-    attempts.delete(sessionId)
-    deps.health.clear("autotitle-failed")
-    deps.log("autotitle:ok", { sessionId, title: effective })
+    forgetSession(deps, sessionId)
+    deps.log("autotitle:ok", { sessionId: token, title: effective })
     return effective
   } catch (err: unknown) {
     attempts.set(sessionId, attempt)
     deps.log("autotitle:fail", {
-      sessionId,
+      sessionId: token,
       title: candidate,
       attempt,
       ...errorFields(new AutoTitleError(sessionId, attempt, maxAttempts, err)),
     })
     if (attempt >= maxAttempts) {
-      deps.log("autotitle:exhausted", { sessionId, attempts: attempt })
-      reportDegraded(
-        deps,
-        "autotitle-failed",
-        `${PLUGIN_ID}: session "${escapeControl(sessionId)}" could not be auto-titled after ${attempt} attempts ` +
-          "and is unaddressable by find_session until it is renamed or the plugin restarts.",
-      )
+      deps.log("autotitle:exhausted", { sessionId: token, attempts: attempt })
+      deps.health.addSubject("autotitle-failed", sessionId)
+      reportDegraded(deps, "autotitle-failed", AUTOTITLE_FAILED_DETAIL)
     }
     return ""
   }
 }
 
 /**
- * Fill missing title/directory/projectId from the live session. A lookup
- * failure throws SessionDescribeError so the event fails instead of
- * registering a hollow entry; a lookup that completes clears the
- * `session-describe-failed` condition.
+ * Fill missing title/directory/projectId from the live session. Registration
+ * must never create a hollow entry because a lookup failed: when the session
+ * has no registry entry yet and the event lacks directory or projectId, the
+ * failure throws SessionDescribeError and the event is skipped (reported
+ * through `session-describe-failed`). Otherwise the event proceeds with the
+ * fields it has (an existing entry keeps its fields; an event that carries
+ * directory and projectId needs nothing more) and the failure is logged once
+ * per session. A lookup that completes removes the session from the failure
+ * sets.
  */
 async function enrichFromLiveSession(
   extracted: ExtractedSessionEvent,
   deps: SyncDeps,
+  existing: RegistryEntry | undefined,
 ): Promise<ExtractedSessionEvent> {
   const describe = deps.describeSession
   if (!describe) return extracted
@@ -959,9 +1069,17 @@ async function enrichFromLiveSession(
   try {
     info = await describe(extracted.sessionId)
   } catch (err: unknown) {
-    throw new SessionDescribeError(extracted.sessionId, err)
+    const failure = new SessionDescribeError(extracted.sessionId, err)
+    const wouldBeHollow =
+      existing === undefined && (extracted.directory.length === 0 || extracted.projectId.length === 0)
+    if (wouldBeHollow) throw failure
+    if (deps.health.addSubject("describe-lookup-logged", extracted.sessionId)) {
+      deps.log("describe:lookup-failed", errorFields(failure))
+    }
+    return extracted
   }
-  deps.health.clear("session-describe-failed")
+  deps.health.removeSubject("session-describe-failed", extracted.sessionId)
+  deps.health.removeSubject("describe-lookup-logged", extracted.sessionId)
   return {
     ...extracted,
     title: extracted.title.length > 0 ? extracted.title : (info.title?.trim() ?? ""),
@@ -976,11 +1094,16 @@ async function applySessionCreated(
 ): Promise<SyncEventOutcome> {
   let effectiveTitle = extracted.title
   let claimedExtracted = extracted
-  if (effectiveTitle.length === 0 && !(await entryName(extracted.sessionId))) {
-    claimedExtracted = await enrichFromLiveSession(extracted, deps)
-    effectiveTitle = claimedExtracted.title
-    if (effectiveTitle.length === 0) {
-      effectiveTitle = await resolveUntitledName(claimedExtracted, deps)
+  if (effectiveTitle.length === 0) {
+    const existing = await existingEntry(extracted.sessionId)
+    if (hasName(existing)) {
+      forgetSession(deps, extracted.sessionId)
+    } else {
+      claimedExtracted = await enrichFromLiveSession(extracted, deps, existing)
+      effectiveTitle = claimedExtracted.title
+      if (effectiveTitle.length === 0) {
+        effectiveTitle = await resolveUntitledName(claimedExtracted, deps)
+      }
     }
   }
   const claimed: ExtractedSessionEvent = { ...claimedExtracted, title: effectiveTitle }
@@ -1002,6 +1125,7 @@ async function applySessionCreated(
     }
     return file
   })
+  if (effectiveTitle.length > 0) forgetSession(deps, extracted.sessionId)
   return outcome ?? { action: "skipped", sessionId: extracted.sessionId }
 }
 
@@ -1010,10 +1134,12 @@ async function applySessionUpdated(
   deps: SyncDeps,
 ): Promise<SyncEventOutcome> {
   let effectiveTitle = extracted.title
-  const named = await entryName(extracted.sessionId)
+  const existing = await existingEntry(extracted.sessionId)
   let claimedExtracted = extracted
-  if (!named) {
-    claimedExtracted = await enrichFromLiveSession(extracted, deps)
+  if (hasName(existing)) {
+    forgetSession(deps, extracted.sessionId)
+  } else {
+    claimedExtracted = await enrichFromLiveSession(extracted, deps, existing)
     effectiveTitle = claimedExtracted.title
     if (effectiveTitle.length === 0) {
       effectiveTitle = await resolveUntitledName(claimedExtracted, deps)
@@ -1081,10 +1207,12 @@ async function applySessionUpdated(
     outcome = { action: "skipped", sessionId: claimed.sessionId }
     return undefined
   })
+  if (effectiveTitle.length > 0) forgetSession(deps, extracted.sessionId)
   return outcome ?? { action: "skipped", sessionId: extracted.sessionId }
 }
 
 async function applySessionDeleted(sessionId: string, deps: SyncDeps): Promise<SyncEventOutcome> {
+  forgetSession(deps, sessionId)
   let outcome: SyncEventOutcome | undefined
   await mutate(async (file) => {
     if (!(sessionId in file.sessions)) {
@@ -1112,14 +1240,15 @@ export async function handleSessionEvent(
   } catch (err: unknown) {
     deps.log("sync:fail", {
       kind: extracted.kind,
-      sessionId: extracted.sessionId,
+      sessionId: sessionToken(extracted.sessionId),
       ...errorFields(err),
     })
     if (err instanceof RegistryCorruptError || err instanceof RegistryReadError) {
       reportDegraded(deps, "registry-unreadable", err.message)
     }
     if (err instanceof SessionDescribeError) {
-      reportDegraded(deps, "session-describe-failed", err.message)
+      deps.health.addSubject("session-describe-failed", extracted.sessionId)
+      reportDegraded(deps, "session-describe-failed", SESSION_DESCRIBE_FAILED_DETAIL)
     }
     return null
   }
@@ -1656,21 +1785,22 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
     retryMs: streamRetryMs(env),
     healthyMs: streamHealthyMs(env),
   }
-  const titleMaxAttempts = autoTitleMaxAttempts(env)
-  const titleAttempts = new Map<string, number>()
+  const autoTitleBudget = autoTitleMaxAttempts(env)
   const sessionGet = ctx.session.get
   const sessionUpdate = ctx.session.update
   if (typeof sessionGet === "function" && typeof sessionUpdate === "function") {
-    deps.titleAttempts = titleAttempts
-    deps.titleMaxAttempts = titleMaxAttempts
-    deps.claimSessionTitle = async (sessionId, candidate) => {
-      const info = (await sessionGet.call(ctx.session, { sessionID: sessionId })) as
-        | { title?: unknown }
-        | undefined
-      const current = typeof info?.title === "string" ? info.title.trim() : ""
-      if (current.length > 0) return current
-      await sessionUpdate.call(ctx.session, { sessionID: sessionId, title: candidate })
-      return candidate
+    deps.autoTitle = {
+      attempts: new Map<string, number>(),
+      maxAttempts: autoTitleBudget,
+      claim: async (sessionId, candidate) => {
+        const info = (await sessionGet.call(ctx.session, { sessionID: sessionId })) as
+          | { title?: unknown }
+          | undefined
+        const current = typeof info?.title === "string" ? info.title.trim() : ""
+        if (current.length > 0) return current
+        await sessionUpdate.call(ctx.session, { sessionID: sessionId, title: candidate })
+        return candidate
+      },
     }
     deps.describeSession = async (sessionId) => {
       const info = (await sessionGet.call(ctx.session, { sessionID: sessionId })) as
