@@ -40,6 +40,8 @@ Licensed Apache-2.0 (see `LICENSE` and `NOTICE`).
 | `SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES` | Consecutive failed event-stream attempts tolerated before the stream is declared dead (so the plugin subscribes at most this value plus one times in a row). Must be a plain base-10 integer >= 0; `0` makes the first failure fatal. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `5` |
 | `SESSION_REGISTRY_SYNC_STREAM_RETRY_MS` | Base backoff (ms) between event-stream resubscribe attempts; failed attempt N waits N times this value. Must be a plain base-10 integer >= 0 (`0` resubscribes immediately). An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `1000` |
 | `SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS` | Health window (ms): the consecutive-failure counter resets only when the stream that just failed had stayed alive at least this long since its subscribe. A stream that delivers events but dies sooner keeps accumulating failures and is eventually declared dead instead of hot-looping. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `60000` |
+| `SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX` | Most `inbox:request-invalid` log lines one watcher writes per invalid streak (a streak lasts while at least one invalid request file is tracked). The first overflow logs one `inbox:request-invalid-suppressed` line, the rest are only counted, and the end of the streak logs one `inbox:request-invalid-streak-end` line with the `logged` and `suppressed` counts. This bounds growth of the shared log from a broken or hostile writer; log rotation is deliberately not the plugin's job. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `20` |
+| `SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES` | Largest inbox request file (bytes) the watcher reads. A larger file is invalid (`too large`) and is never opened; reads are limited to this value plus one byte. Must be a plain base-10 integer >= 1. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `1048576` (1 MiB) |
 
 ## Install / pin usage
 
@@ -75,7 +77,7 @@ allowlist; `prepublishOnly` gates a registry publish on a clean compile.
   cleanly ended event stream is resubscribed with backoff. Runtime failures
   never throw into the host: they are logged, and the conditions listed under
   "Failure visibility" are additionally reported loudly. An invalid
-  configuration value (the heartbeat or stream knobs) is the exception: it
+  configuration value (the heartbeat, stream or inbox knobs) is the exception: it
   fails plugin startup with a `ConfigError`, and startup also fails with a
   plain `Error` when no state dir can be resolved (neither `XDG_STATE_HOME`
   nor `HOME` set). A corrupt or unreadable registry is never overwritten.
@@ -117,7 +119,7 @@ directly to process stderr and logging continues.
 | `registry-unreadable` | The registry file is corrupt (invalid JSON, wrong root, unknown schema version, `sessions` not an object) or cannot be read (for example a permission error or the path is a directory). The plugin never overwrites it | The next successful event sync, `find_session` lookup, or inbox registry read (the inbox reads the registry only while a request file is pending) | Inspect or repair the file, or remove it to start from an empty registry |
 | `log-sink-failed` | The diagnostic log (`session-registry-sync.log` in the state dir) cannot be written, so diagnostics are being lost | The next successful log append | Check permissions and free disk space of the state dir |
 | `inbox-unreadable` | The inbox messages dir (`messages` in the state dir) cannot be listed for a reason other than not existing yet (for example the path is a file, or a permission error), so `ask_session` requests are not delivered. A missing dir (ENOENT) is the normal not-yet-created state: no log, no condition. Logged once per failure streak as `inbox:readdir-fail` | The next successful listing of the messages dir (a missing dir counts) | Check that the path is a directory and its permissions |
-| `inbox-response-write-failed` | The answer to an `ask_session` request could not be written (`<requestId>.res.json` in the messages dir). Logged once per failure streak as `inbox:response-write-fail`. The answer is kept in memory and retried on each poll tick (about once a second) until it is written or 5 minutes (the request timeout, after which the asker has given up) have passed since the first failed write; the target session is not asked again meanwhile. At the deadline the answer is dropped: `inbox:response-dropped` is logged and one `session-registry-sync: ERROR inbox response for request <id> dropped ...` stderr line is written | The next successful response write, unless another response write is still failing. Dropping an answer does not clear it | Check permissions and free disk space of the messages dir and remove anything blocking the response file path |
+| `inbox-response-write-failed` | The answer to an `ask_session` request could not be written (`<requestId>.res.json` in the messages dir). `inbox:response-write-fail` is logged once per failed answer (request id); the DEGRADED stderr line and the condition are once per transition. The answer is kept in memory and retried on each poll tick (about once a second) until it is written or 5 minutes (the request timeout, after which the asker has given up) have passed since the first failed write; the target session is not asked a second time while the answer is pending. At the deadline the answer is dropped: `inbox:response-dropped` is logged and one `session-registry-sync: ERROR inbox response for request <id> dropped ...` stderr line is written. After a drop the request id is remembered and the request is NOT asked again while its `.req.json` remains in the messages dir; that memory is cleared when the file is removed (a re-created request with the same id is a new request) | The next successful response write, unless another response write is still pending (it clears only when no failed write remains). Dropping an answer does not clear it | Check permissions and free disk space of the messages dir and remove anything blocking the response file path |
 
 Details name the component, the failing path, the cause class or errno code
 and a remediation sentence. They never include file content or raw parser
@@ -126,19 +128,34 @@ allowlist `[A-Za-z0-9_.-]{1,64}` and replaced by `unknown` otherwise, and
 control characters in paths are escaped (`\uXXXX`), so no error value can
 forge or split a stderr line or banner.
 
-An invalid inbox request file is deliberately log-only. A request file that
-cannot be parsed (for example a torn write), is not a JSON object, lacks a
-non-empty string `toSessionId` or `question`, or is present but unreadable is
+Invalid inbox request files are deliberately log-only. A request file is
+invalid when it cannot be parsed (for example a torn write), is not a JSON
+object, lacks a non-empty string `toSessionId` or `question`, is not a regular
+file (a FIFO, socket, device, directory or symlink is never opened), or is
+larger than `SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES`. Such a file is
 logged once per file signature (size plus mtime) as `inbox:request-invalid`
 with the file name, a cause class (`invalid JSON`, `root is not an object`,
-`missing toSessionId`, `missing question`, or `unreadable` with the errno
-code) and a remediation; never with file content or the parser message. It
-raises no stderr line and no degraded condition, and no response file is
-written: the messages dir is shared by every session on the host, every
-watcher sees the same file, and the process that wrote it owns the fix. The
-file is not re-read while its signature is unchanged; a rewrite is judged
-again, and the bookkeeping entry is dropped when the file leaves the
-directory.
+`missing toSessionId`, `missing question`, `not a regular file`, `too large`)
+and a remediation; never with file content or the parser message. It raises
+no stderr line and no degraded condition, and no response file is written:
+the messages dir is shared by every session on the host, every watcher sees
+the same file, and the process that wrote it owns the fix. These files are
+skipped unread while their signature is unchanged; a rewrite is judged again,
+and the bookkeeping entry is dropped when the file leaves the directory. A
+file that is present but cannot be opened (an error other than ENOENT) is
+different: it is retried every tick and logged once per errno code
+(`causeClass` `unreadable`, with the `code`). Request files are opened
+non-blocking without following symlinks, re-checked with `fstat`, and read for
+at most the size cap plus one byte.
+
+The invalid-request log is bounded per watcher and per invalid streak (see
+`SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX`): beyond the cap the first
+overflow logs one `inbox:request-invalid-suppressed` line (with the cap),
+later ones are only counted, and when the streak ends (no invalid file is
+tracked any more) one `inbox:request-invalid-streak-end` line reports
+`{ logged, suppressed }`. Log rotation is deliberately not the plugin's job
+(12-factor); the cap bounds growth. Inbox polls do not overlap: a poll that
+fires while the previous one is still running is skipped.
 
 Not yet covered by the loud channels (best-effort; a later change addresses
 them): registry write failures during event sync and auto-title or

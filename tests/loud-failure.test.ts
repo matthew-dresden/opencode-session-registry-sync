@@ -28,6 +28,9 @@ import plugin, {
   getRegistryPath,
   getStateDir,
   handleSessionEvent,
+  inboxInvalidLogMax,
+  inboxMaxRequestBytes,
+  inboxOptionsFromEnv,
   readRegistry,
   runEventLoop,
   startInbox,
@@ -57,6 +60,8 @@ const REGISTRY_REMEDIATION =
 const MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
 const RETRY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_RETRY_MS"
 const HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
+const INVALID_LOG_MAX_VAR = "SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX"
+const MAX_REQUEST_BYTES_VAR = "SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES"
 const HEALTHY_MS_DEFAULT = 60_000
 /** Backoff far beyond any test run: it can only end through abort, never by elapsing. */
 const NEVER_ELAPSING_RETRY_MS = 60 * 60 * 1000
@@ -743,6 +748,8 @@ const KNOBS: ReadonlyArray<{ variable: string; bad: string[]; good: string[] }> 
   { variable: MAX_RETRIES_VAR, bad: ["abc", "-1", "1.5", "1e3", "NaN"], good: ["0", "3", " 7 "] },
   { variable: RETRY_MS_VAR, bad: ["abc", "-1", "1.5", "1e3", "NaN"], good: ["0", "3", " 7 "] },
   { variable: HEALTHY_MS_VAR, bad: ["abc", "0", "-1", "1.5", "1e3", "NaN"], good: ["1", "3", " 7 "] },
+  { variable: INVALID_LOG_MAX_VAR, bad: ["abc", "0", "-1", "1.5", "1e3", "NaN"], good: ["1", "3", " 7 "] },
+  { variable: MAX_REQUEST_BYTES_VAR, bad: ["abc", "0", "-1", "1.5", "1e3", "NaN"], good: ["1", "3", " 7 "] },
 ]
 
 describe("stream knobs", () => {
@@ -757,6 +764,19 @@ describe("stream knobs", () => {
     assert.equal(streamRetryMs({ [RETRY_MS_VAR]: "0" }), 0)
     assert.equal(streamHealthyMs({ [HEALTHY_MS_VAR]: "1" }), 1)
     assert.throws(() => streamHealthyMs({ [HEALTHY_MS_VAR]: "0" }), ConfigError)
+  })
+
+  test("inbox knob defaults are 20 invalid log lines per streak and 1 MiB requests", () => {
+    assert.equal(inboxInvalidLogMax({}), 20)
+    assert.equal(inboxMaxRequestBytes({}), 1024 * 1024)
+  })
+
+  test("inboxOptionsFromEnv maps both knobs into the inbox options", () => {
+    assert.deepEqual(inboxOptionsFromEnv({ [INVALID_LOG_MAX_VAR]: "4", [MAX_REQUEST_BYTES_VAR]: "512" }), {
+      invalidLogMax: 4,
+      maxRequestBytes: 512,
+    })
+    assert.deepEqual(inboxOptionsFromEnv({}), { invalidLogMax: 20, maxRequestBytes: 1024 * 1024 })
   })
 
   for (const { variable, bad, good } of KNOBS) {

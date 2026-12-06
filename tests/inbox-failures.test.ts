@@ -7,6 +7,9 @@
  * - torn / invalid request file -> `inbox:request-invalid` once per file
  *   signature, log-only (no stderr, no condition, no response file), never
  *   re-read while unchanged, never any file content in the output.
+ * - invalid-request logging is bounded per streak (a cap, one suppressed line,
+ *   one streak-end summary); FIFOs, symlinks, directories and oversize files are
+ *   rejected without being opened or read whole; overlapping ticks are skipped.
  * - answer write failure -> `inbox:response-write-fail` once per streak plus
  *   the `inbox-response-write-failed` condition; the answer is retried each
  *   tick until it lands or the request timeout elapses (`inbox:response-dropped`),
@@ -18,6 +21,7 @@
  */
 
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import {
   existsSync,
   mkdirSync,
@@ -25,11 +29,12 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
   promises as fsPromises,
 } from "node:fs"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { afterEach, describe, mock, test } from "node:test"
 
 import {
@@ -259,15 +264,15 @@ const INVALID_REQUESTS: ReadonlyArray<{ name: string; file: string; content: str
   { name: "string root", file: "str", content: JSON.stringify(MARKER), causeClass: "root is not an object" },
 ]
 
-/** Spy on every file read under the messages dir (the registry file is not counted). */
+/** Spy on every open of a request file (the only way request content is read); returns opens per request id. */
 function spyRequestReads(): (id: string) => number {
-  const original = fsPromises.readFile.bind(fsPromises)
-  const reads: string[] = []
-  mock.method(fsPromises, "readFile", (...args: Parameters<typeof fsPromises.readFile>) => {
-    reads.push(String(args[0]))
-    return original(...args)
+  const original = fsPromises.open.bind(fsPromises)
+  const opened: string[] = []
+  mock.method(fsPromises, "open", async (path: string, ...rest: unknown[]) => {
+    opened.push(String(path))
+    return original(path, ...(rest as []))
   })
-  return (id) => reads.filter((p) => p === reqPath(id)).length
+  return (id) => opened.filter((p) => p === reqPath(id)).length
 }
 
 describe("invalid request files are logged once, never re-read, never content-leaking", () => {
@@ -362,24 +367,262 @@ describe("invalid request files are logged once, never re-read, never content-le
     assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "pruned entry: the same-named file is judged afresh")
   })
 
-  test("a present but unreadable request file logs once per streak with the errno code, log-only", async () => {
-    mkdirSync(reqPath("dirreq"), { recursive: true })
+  test("a present request file that cannot be opened logs once per streak with the errno code, log-only", async () => {
+    mkdirSync(messagesDir(), { recursive: true })
+    writeFileSync(reqPath("locked"), JSON.stringify({ toSessionId: OWNED_SESSION, question: QUESTION_TEXT }))
+    const original = fsPromises.open.bind(fsPromises)
+    mock.method(fsPromises, "open", async (path: string, ...rest: unknown[]) => {
+      if (String(path) === reqPath("locked")) {
+        throw Object.assign(new Error("denied"), { code: "EACCES" })
+      }
+      return original(path, ...(rest as []))
+    })
     const w = startWatcher(parkedCtx())
     await ticks(w, MANY_TICKS)
 
     const records = w.logsNamed("inbox:request-invalid")
     assert.equal(records.length, 1, "one log line for the whole streak")
-    assert.equal(records[0]?.fields.file, "dirreq.req.json")
+    assert.equal(records[0]?.fields.file, "locked.req.json")
     assert.equal(records[0]?.fields.causeClass, "unreadable")
-    assert.equal(records[0]?.fields.code, "EISDIR")
+    assert.equal(records[0]?.fields.code, "EACCES")
     assert.deepEqual(w.stderr, [])
     assert.deepEqual(w.health.snapshot(), [])
 
-    rmSync(reqPath("dirreq"), { recursive: true })
-    writeFileSync(reqPath("dirreq"), "{ torn")
+    writeFileSync(reqPath("locked"), "{ torn")
+    mock.restoreAll()
     await w.tick()
     assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "the new condition is a new streak")
     assert.equal(w.logsNamed("inbox:request-invalid")[1]?.fields.causeClass, "invalid JSON")
+  })
+
+  test("a file that vanishes between listing and read is not invalid: no log, and its entry is dropped", async () => {
+    mkdirSync(messagesDir(), { recursive: true })
+    writeFileSync(reqPath("bad"), "{ torn")
+    const w = startWatcher(parkedCtx())
+    await ticks(w, 2)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1)
+
+    const original = fsPromises.lstat.bind(fsPromises)
+    let vanished = false
+    mock.method(fsPromises, "lstat", async (path: string, ...rest: unknown[]) => {
+      if (!vanished && String(path) === reqPath("bad")) {
+        vanished = true
+        throw Object.assign(new Error("gone"), { code: "ENOENT" })
+      }
+      return original(path, ...(rest as []))
+    })
+    await w.tick()
+    assert.equal(vanished, true, "the spy fired")
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "ENOENT logs nothing")
+    assert.equal(
+      w.logs.filter((l) => l.fields.causeClass === "unreadable").length,
+      0,
+      "ENOENT is not an unreadable file",
+    )
+
+    await w.tick()
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "its entry was dropped: the file is judged afresh")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Bounded invalid-request logging
+// ---------------------------------------------------------------------------
+
+const LOG_CAP = 3
+
+function writeInvalid(id: string): void {
+  mkdirSync(messagesDir(), { recursive: true })
+  writeFileSync(reqPath(id), `{ torn ${id}`)
+}
+
+function bumpMtime(id: string, step: number): void {
+  const t = FIXED_MTIME_SECONDS + step
+  utimesSync(reqPath(id), t, t)
+}
+
+describe("invalid-request logging is bounded per streak", () => {
+  test("a flood of invalid files logs exactly the cap, one suppressed line, and a streak-end summary; a new streak logs again", async () => {
+    const flood = 7
+    for (let i = 0; i < flood; i += 1) writeInvalid(`flood_${i}`)
+    const w = startWatcher(parkedCtx(), { invalidLogMax: LOG_CAP })
+    await ticks(w, 4)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, LOG_CAP)
+    assert.equal(w.logsNamed("inbox:request-invalid-suppressed").length, 1)
+    assert.equal(w.logsNamed("inbox:request-invalid-suppressed")[0]?.fields.cap, LOG_CAP)
+    assert.equal(w.logsNamed("inbox:request-invalid-streak-end").length, 0, "the streak is still running")
+
+    const bumps = 5
+    for (let i = 1; i <= bumps; i += 1) {
+      bumpMtime("flood_6", i)
+      await w.tick()
+    }
+    assert.equal(w.logsNamed("inbox:request-invalid").length, LOG_CAP, "mtime bumps stay within the cap")
+    assert.equal(w.logsNamed("inbox:request-invalid-suppressed").length, 1, "one suppressed line per streak")
+
+    for (let i = 0; i < flood; i += 1) rmSync(reqPath(`flood_${i}`))
+    await w.tick()
+    const ends = w.logsNamed("inbox:request-invalid-streak-end")
+    assert.equal(ends.length, 1)
+    assert.equal(ends[0]?.fields.logged, LOG_CAP)
+    assert.equal(ends[0]?.fields.suppressed, flood - LOG_CAP + bumps)
+
+    writeInvalid("second_streak")
+    await ticks(w, 2)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, LOG_CAP + 1, "a later streak logs again")
+    assert.equal(w.logsNamed("inbox:request-invalid-suppressed").length, 1)
+    rmSync(reqPath("second_streak"))
+    await w.tick()
+    assert.equal(w.logsNamed("inbox:request-invalid-streak-end").length, 2)
+    assert.equal(w.logsNamed("inbox:request-invalid-streak-end")[1]?.fields.logged, 1)
+    assert.equal(w.logsNamed("inbox:request-invalid-streak-end")[1]?.fields.suppressed, 0)
+
+    for (let i = 0; i < flood; i += 1) writeInvalid(`third_${i}`)
+    await ticks(w, 2)
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 2 * LOG_CAP + 1)
+    assert.equal(w.logsNamed("inbox:request-invalid-suppressed").length, 2, "the third streak announces its own suppression")
+    assert.deepEqual(w.stderr, [], "bounded logging stays log-only")
+  })
+
+  test("one file whose mtime is bumped repeatedly is bounded too", async () => {
+    writeInvalid("hot")
+    bumpMtime("hot", 0)
+    const w = startWatcher(parkedCtx(), { invalidLogMax: LOG_CAP })
+    await w.tick()
+    const bumps = 6
+    for (let i = 1; i <= bumps; i += 1) {
+      bumpMtime("hot", i)
+      await w.tick()
+    }
+    assert.equal(w.logsNamed("inbox:request-invalid").length, LOG_CAP)
+    assert.equal(w.logsNamed("inbox:request-invalid-suppressed").length, 1)
+    rmSync(reqPath("hot"))
+    await w.tick()
+    assert.equal(w.logsNamed("inbox:request-invalid-streak-end")[0]?.fields.suppressed, bumps + 1 - LOG_CAP)
+  })
+
+  test("an unchanged invalid file is still skipped unread while the cap is exceeded", async () => {
+    for (let i = 0; i < LOG_CAP + 2; i += 1) writeInvalid(`f_${i}`)
+    const readsOf = spyRequestReads()
+    const w = startWatcher(parkedCtx(), { invalidLogMax: LOG_CAP })
+    await ticks(w, MANY_TICKS)
+    for (let i = 0; i < LOG_CAP + 2; i += 1) assert.equal(readsOf(`f_${i}`), 1, `f_${i} read once`)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// File handling: non-regular files, size cap, overlapping ticks
+// ---------------------------------------------------------------------------
+
+function causeOf(w: Watcher, file: string): unknown {
+  return w.logsNamed("inbox:request-invalid").find((l) => l.fields.file === file)?.fields.causeClass
+}
+
+describe("request files are opened only when they are small regular files", () => {
+  test("a FIFO is 'not a regular file' and the tick returns instead of blocking on open", async () => {
+    mkdirSync(messagesDir(), { recursive: true })
+    const made = spawnSync("mkfifo", [reqPath("fifo")])
+    assert.equal(made.status, 0, "mkfifo must succeed")
+    const w = startWatcher(parkedCtx())
+    await awaitReady(ticks(w, 3), "ticks to return despite a FIFO request file")
+    assert.equal(causeOf(w, "fifo.req.json"), "not a regular file")
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "logged once")
+  })
+
+  test("a symlink (even to a valid request), a directory and a non-file are 'not a regular file' and never opened", async () => {
+    writeRegistry()
+    writeRequest("real", FOREIGN_SESSION)
+    symlinkSync(reqPath("real"), reqPath("link"))
+    mkdirSync(reqPath("dir"))
+    const opensOf = spyRequestReads()
+    const answerer = answeringCtx()
+    const w = startWatcher(answerer.ctx)
+    await ticks(w, 3)
+    assert.equal(causeOf(w, "link.req.json"), "not a regular file")
+    assert.equal(causeOf(w, "dir.req.json"), "not a regular file")
+    assert.equal(opensOf("link"), 0, "the symlink is never opened")
+    assert.equal(opensOf("dir"), 0, "the directory is never opened")
+    assert.deepEqual(answerer.prompts, [])
+  })
+
+  test("an oversize file is 'too large' without being opened or read", async () => {
+    const cap = 64
+    mkdirSync(messagesDir(), { recursive: true })
+    writeFileSync(reqPath("big"), JSON.stringify({ toSessionId: OWNED_SESSION, question: "x".repeat(cap * 4) }))
+    const opensOf = spyRequestReads()
+    const w = startWatcher(parkedCtx(), { maxRequestBytes: cap })
+    await ticks(w, 3)
+    assert.equal(causeOf(w, "big.req.json"), "too large")
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1)
+    assert.equal(opensOf("big"), 0, "an oversize file is never opened")
+  })
+
+  test("a request exactly at the cap is read normally", async () => {
+    writeRegistry()
+    writeRequest("fits", OWNED_SESSION)
+    const cap = statSync(reqPath("fits")).size
+    const answerer = answeringCtx()
+    const w = startWatcher(answerer.ctx, { maxRequestBytes: cap })
+    await w.tick()
+    await w.waitFor("inbox:response-written")
+    assert.deepEqual(answerer.prompts, [QUESTION_TEXT])
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 0)
+  })
+
+  test("a file that grows after the size checks is read for at most cap + 1 bytes and is 'too large'", async () => {
+    const cap = 64
+    mkdirSync(messagesDir(), { recursive: true })
+    writeFileSync(reqPath("grow"), "x".repeat(cap * 8))
+    const target = reqPath("grow")
+    const claimCap = <T extends object>(stats: T): T => Object.create(stats, { size: { value: cap } }) as T
+    const originalLstat = fsPromises.lstat.bind(fsPromises)
+    mock.method(fsPromises, "lstat", async (path: string, ...rest: unknown[]) => {
+      const st = await originalLstat(path, ...(rest as []))
+      return String(path) === target ? claimCap(st) : st
+    })
+    let bytesRead = 0
+    const originalOpen = fsPromises.open.bind(fsPromises)
+    mock.method(fsPromises, "open", async (path: string, ...rest: unknown[]) => {
+      const handle = await originalOpen(path, ...(rest as []))
+      if (String(path) !== target) return handle
+      const realStat = handle.stat.bind(handle)
+      const realRead = handle.read.bind(handle) as (...args: unknown[]) => Promise<{ bytesRead: number }>
+      Object.assign(handle, {
+        stat: async () => claimCap(await realStat()),
+        read: async (...args: unknown[]) => {
+          const result = await realRead(...args)
+          bytesRead += result.bytesRead
+          return result
+        },
+      })
+      return handle
+    })
+    const w = startWatcher(parkedCtx(), { maxRequestBytes: cap })
+    await ticks(w, 2)
+    assert.equal(causeOf(w, "grow.req.json"), "too large")
+    assert.ok(bytesRead > 0 && bytesRead <= cap + 1, `read ${bytesRead} bytes, limit ${cap + 1}`)
+  })
+})
+
+describe("overlapping ticks are skipped, not queued", () => {
+  test("a second tick while the first is blocked does nothing", async () => {
+    mkdirSync(messagesDir(), { recursive: true })
+    const gate = deferred()
+    const original = fsPromises.readdir.bind(fsPromises)
+    let listings = 0
+    mock.method(fsPromises, "readdir", async (path: string, ...rest: unknown[]) => {
+      listings += 1
+      await gate.promise
+      return original(path, ...(rest as []))
+    })
+    const w = startWatcher(parkedCtx())
+    const first = w.tick()
+    await awaitReady(w.tick(), "the overlapping tick to return immediately")
+    assert.equal(listings, 1, "the overlapping tick did not list the dir")
+    gate.resolve()
+    await awaitReady(first, "the first tick to finish")
+    await w.tick()
+    assert.equal(listings, 2, "ticks run again once the previous one has finished")
   })
 })
 
@@ -387,14 +630,16 @@ describe("invalid request files are logged once, never re-read, never content-le
 // Row 04: answer write failures
 // ---------------------------------------------------------------------------
 
-/** Make every `.res.json` rename fail with EIO while `state.blocked` is true; other renames pass through. */
-function blockResponseRenames(): { blocked: boolean; attempts: number } {
-  const state = { blocked: true, attempts: 0 }
+/** Make the `.res.json` rename of every id in `blocked` fail with EIO; other renames pass through. */
+function blockResponseRenames(...ids: string[]): { blocked: Set<string>; attempts: number } {
+  const state = { blocked: new Set(ids), attempts: 0 }
   const original = fsPromises.rename.bind(fsPromises)
   mock.method(fsPromises, "rename", async (from: string, to: string) => {
     if (String(to).endsWith(".res.json")) {
       state.attempts += 1
-      if (state.blocked) throw Object.assign(new Error("simulated write failure"), { code: "EIO" })
+      if (state.blocked.has(basename(String(to), ".res.json"))) {
+        throw Object.assign(new Error("simulated write failure"), { code: "EIO" })
+      }
     }
     return original(from, to)
   })
@@ -434,7 +679,7 @@ describe("a failed answer write is retried, loud, and never re-asks the target",
   test("write failure: one log + one stderr line per streak, banner, one prompt, retry each tick, success clears", async () => {
     writeRegistry()
     writeRequest("req_1", OWNED_SESSION)
-    const renames = blockResponseRenames()
+    const renames = blockResponseRenames("req_1")
     const answerer = answeringCtx()
     const w = startWatcher(answerer.ctx)
     await w.tick()
@@ -462,7 +707,7 @@ describe("a failed answer write is retried, loud, and never re-asks the target",
     assert.equal(renames.attempts, 1 + MANY_TICKS, "the write is retried on each following tick")
     assert.equal(existsSync(resPath("req_1")), false)
 
-    renames.blocked = false
+    renames.blocked.clear()
     await w.tick()
     assert.equal(readResponse("req_1").reply, REPLY_TEXT, "the retained answer is written once the blocker is gone")
     assert.deepEqual(w.health.snapshot(), [], "a successful response write clears the condition")
@@ -493,10 +738,49 @@ describe("a failed answer write is retried, loud, and never re-asks the target",
     assert.deepEqual(w.health.snapshot(), [])
   })
 
+  test("two answers failing concurrently: one log line each, ONE stderr line and ONE condition", async () => {
+    writeRegistry()
+    writeRequest("req_a", OWNED_SESSION)
+    writeRequest("req_b", OWNED_SESSION)
+    blockResponseRenames("req_a", "req_b")
+    const answerer = answeringCtx()
+    const w = startWatcher(answerer.ctx)
+    await w.tick()
+    await w.waitFor("inbox:response-write-fail", 2)
+    await ticks(w, MANY_TICKS)
+    const logged = w.logsNamed("inbox:response-write-fail").map((l) => l.fields.requestId)
+    assert.deepEqual([...logged].sort(), ["req_a", "req_b"], "one log line per failed answer, none repeated per tick")
+    assert.equal(w.stderr.length, 1, "the DEGRADED stderr line is once per transition")
+    assert.deepEqual(codes(w.health), ["inbox-response-write-failed"])
+    assert.equal(answerer.prompts.length, 2, "each target question was asked once")
+  })
+
+  test("the condition clears only when no other write is pending", async () => {
+    writeRegistry()
+    writeRequest("req_a", OWNED_SESSION)
+    writeRequest("req_b", OWNED_SESSION)
+    const renames = blockResponseRenames("req_a", "req_b")
+    const w = startWatcher(answeringCtx().ctx)
+    await w.tick()
+    await w.waitFor("inbox:response-write-fail", 2)
+
+    renames.blocked.delete("req_a")
+    await w.tick()
+    assert.equal(readResponse("req_a").reply, REPLY_TEXT, "the recovered write landed")
+    assert.equal(existsSync(resPath("req_b")), false)
+    assert.deepEqual(codes(w.health), ["inbox-response-write-failed"], "still degraded: req_b is pending")
+
+    renames.blocked.delete("req_b")
+    await w.tick()
+    assert.equal(readResponse("req_b").reply, REPLY_TEXT)
+    assert.deepEqual(w.health.snapshot(), [], "cleared once the last pending write landed")
+    assert.equal(w.stderr.length, 1)
+  })
+
   test("expiry: the answer is dropped loudly after the request timeout and the target is still not re-asked", async () => {
     writeRegistry()
     writeRequest("req_exp", OWNED_SESSION)
-    const renames = blockResponseRenames()
+    const renames = blockResponseRenames("req_exp")
     const clock = fakeClock()
     const answerer = answeringCtx()
     const w = startWatcher(answerer.ctx, { now: clock.now, requestTimeoutMs: REQUEST_TIMEOUT_MS })
@@ -526,7 +810,7 @@ describe("a failed answer write is retried, loud, and never re-asks the target",
     // Pruning: once the request file leaves the listing, the same id is a fresh request.
     rmSync(reqPath("req_exp"))
     await w.tick()
-    renames.blocked = false
+    renames.blocked.clear()
     writeRequest("req_exp", OWNED_SESSION)
     await w.tick()
     await w.waitFor("inbox:response-written")

@@ -56,7 +56,7 @@
  * Failure discipline: runtime failures never throw into the host
  * (handleSessionEvent returns null and logs `sync:fail`; tool-level failures
  * return readable error strings). The one exception is configuration: an
- * invalid operator-supplied environment value (heartbeat or stream knobs)
+ * invalid operator-supplied environment value (heartbeat, stream or inbox knobs)
  * fails plugin startup with a ConfigError; startup also fails, with a plain
  * Error, when no state dir can be resolved (neither XDG_STATE_HOME nor HOME
  * set). Conditions that impair sync or its diagnostics are also surfaced
@@ -75,18 +75,41 @@
  * messages dir cannot be listed for a reason other than not existing yet;
  * logged as `inbox:readdir-fail` once per failure streak; clears on the next
  * successful listing, including ENOENT) and `inbox-response-write-failed` (an
- * ask_session answer could not be written; logged as
- * `inbox:response-write-fail` once per streak, the answer is kept in memory
+ * ask_session answer could not be written; `inbox:response-write-fail` is
+ * logged once per failed answer (request id) while the DEGRADED stderr line
+ * and the condition are once per transition. The answer is kept in memory
  * and retried each poll tick until it is written or INBOX_REQUEST_TIMEOUT_MS
  * has elapsed, when it is dropped with `inbox:response-dropped` and one
- * stderr ERROR line; clears on the next successful response write while no
- * other write is still failing). A request file that is torn or not a valid
- * request is deliberately log-only (`inbox:request-invalid`, once per file
- * signature, no content, no stderr, no condition, no response file): the
- * messages dir is shared by every session on the host, so the writer of the
- * file owns the fix. A dropped event stream is resubscribed with backoff
- * before it is declared dead. If a loud channel itself fails (a throwing
- * stderr writer or log sink handler) a last-resort
+ * stderr ERROR line. After a drop the request id is remembered and the
+ * request is NOT asked again while its `.req.json` remains in the messages
+ * dir; that memory is cleared when the file is removed. The condition clears
+ * on the next successful response write while no other write is pending; a
+ * drop does not clear it).
+ *
+ * Inbox request files are read only when they are small regular files: the
+ * entry is lstat'ed first and a FIFO, socket, device, directory or symlink
+ * is invalid ('not a regular file') and never opened; a file over
+ * SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES is invalid ('too large');
+ * otherwise it is opened (non-blocking, no symlink following), re-checked
+ * with fstat, and at most cap + 1 bytes are read. A request file that is
+ * invalid (torn, not a JSON object, missing toSessionId or question, not a
+ * regular file, too large) is deliberately log-only: `inbox:request-invalid`
+ * once per file signature (size + mtime), no content, no stderr, no
+ * condition, no response file; the messages dir is shared by every session
+ * on the host, so the writer of the file owns the fix. Such a file is
+ * skipped unread while its signature is unchanged. An unreadable file
+ * (an error opening it other than ENOENT) is retried every tick and logged
+ * once per errno. The log is bounded: at most
+ * SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX `inbox:request-invalid` lines
+ * per watcher per invalid streak (a streak lasts while at least one invalid
+ * file is tracked); the first overflow logs one
+ * `inbox:request-invalid-suppressed` line, and when the streak ends one
+ * `inbox:request-invalid-streak-end` line reports {logged, suppressed}. Log
+ * rotation is deliberately not the plugin's job (12-factor); the cap bounds
+ * growth. Inbox polls do not overlap: a tick that fires while the previous
+ * one is still running is skipped. A dropped event stream is resubscribed
+ * with backoff before it is declared dead. If a loud channel itself fails (a
+ * throwing stderr writer or log sink handler) a last-resort
  * `session-registry-sync: ERROR ...` line goes straight to process stderr.
  *
  * Not yet covered by the loud channels (best-effort, a later change
@@ -97,7 +120,7 @@
  */
 
 import { randomUUID } from "node:crypto"
-import { promises as fs } from "node:fs"
+import { constants as fsConstants, promises as fs, type Stats } from "node:fs"
 import { hostname } from "node:os"
 import { basename, dirname, join } from "node:path"
 
@@ -155,9 +178,29 @@ const DEFAULT_STREAM_RETRY_MS = 1000
  */
 const DEFAULT_STREAM_HEALTHY_MS = 60_000
 
+/**
+ * Most `inbox:request-invalid` log lines one watcher writes per invalid
+ * streak (a streak is the continuous presence of at least one tracked invalid
+ * request file); the rest are counted and summarized, so a hostile or broken
+ * writer cannot grow the shared, unrotated log without bound. Override with
+ * SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX (integer >= 1; an invalid value
+ * fails plugin startup with a ConfigError).
+ */
+const DEFAULT_INBOX_INVALID_LOG_MAX = 20
+
+/**
+ * Largest request file (bytes) the inbox will read; bigger files are invalid
+ * ('too large') and never read whole. Override with
+ * SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES (integer >= 1; an invalid
+ * value fails plugin startup with a ConfigError).
+ */
+const DEFAULT_INBOX_MAX_REQUEST_BYTES = 1024 * 1024
+
 const STREAM_MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
 const STREAM_RETRY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_RETRY_MS"
 const STREAM_HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
+const INBOX_INVALID_LOG_MAX_VAR = "SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX"
+const INBOX_MAX_REQUEST_BYTES_VAR = "SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES"
 
 /** renamedFrom trail is capped; oldest names fall off first. */
 const RENAMED_FROM_LIMIT = 10
@@ -255,6 +298,22 @@ export function streamRetryMs(env: NodeJS.ProcessEnv = process.env): number {
 export function streamHealthyMs(env: NodeJS.ProcessEnv = process.env): number {
   return readIntegerEnv(env, STREAM_HEALTHY_MS_VAR, {
     defaultValue: DEFAULT_STREAM_HEALTHY_MS,
+    min: 1,
+  })
+}
+
+/** Invalid-request log cap per streak; an invalid SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX throws ConfigError. */
+export function inboxInvalidLogMax(env: NodeJS.ProcessEnv = process.env): number {
+  return readIntegerEnv(env, INBOX_INVALID_LOG_MAX_VAR, {
+    defaultValue: DEFAULT_INBOX_INVALID_LOG_MAX,
+    min: 1,
+  })
+}
+
+/** Largest readable request file; an invalid SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES throws ConfigError. */
+export function inboxMaxRequestBytes(env: NodeJS.ProcessEnv = process.env): number {
+  return readIntegerEnv(env, INBOX_MAX_REQUEST_BYTES_VAR, {
+    defaultValue: DEFAULT_INBOX_MAX_REQUEST_BYTES,
     min: 1,
   })
 }
@@ -1238,10 +1297,8 @@ export function createFindSessionTool(
 // ---------------------------------------------------------------------------
 
 interface FileRequest {
-  requestId: string
   toSessionId: string
   question: string
-  createdAt: number
 }
 
 interface FileResponse {
@@ -1332,6 +1389,8 @@ async function askAndWaitForReply(
 
 const REQUEST_SUFFIX = ".req.json"
 
+const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fsConstants
+
 const INBOX_UNREADABLE_REMEDIATION =
   "check the permissions of the messages dir and that the path is a directory; ask_session requests cannot be delivered until it is readable"
 
@@ -1341,7 +1400,13 @@ const REQUEST_INVALID_REMEDIATION =
 const RESPONSE_WRITE_REMEDIATION =
   "check the permissions and free disk space of the messages dir and remove anything blocking the response file path; the answer is retried until the request timeout elapses"
 
-type InvalidRequestCause = "invalid JSON" | "missing toSessionId" | "missing question" | "root is not an object"
+type InvalidRequestCause =
+  | "invalid JSON"
+  | "missing toSessionId"
+  | "missing question"
+  | "root is not an object"
+  | "not a regular file"
+  | "too large"
 
 type RequestJudgement = { ok: true; request: FileRequest } | { ok: false; causeClass: InvalidRequestCause }
 
@@ -1349,8 +1414,8 @@ function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0
 }
 
-/** Parse and validate a request file; the requestId is the file name stem, never a field of the content. */
-function judgeRequest(requestId: string, raw: string): RequestJudgement {
+/** Parse and validate a request file; the request id is the file name stem, never a field of the content. */
+function judgeRequest(raw: string): RequestJudgement {
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
@@ -1365,12 +1430,7 @@ function judgeRequest(requestId: string, raw: string): RequestJudgement {
   if (!nonEmptyString(candidate.question)) return { ok: false, causeClass: "missing question" }
   return {
     ok: true,
-    request: {
-      requestId,
-      toSessionId: candidate.toSessionId,
-      question: candidate.question,
-      createdAt: typeof candidate.createdAt === "number" ? candidate.createdAt : 0,
-    },
+    request: { toSessionId: candidate.toSessionId, question: candidate.question },
   }
 }
 
@@ -1382,6 +1442,15 @@ export interface InboxOptions {
   requestTimeoutMs?: number
   /** Poll interval while waiting for the target's reply (default RESPONSE_POLL_MS). */
   responsePollMs?: number
+  /** Most `inbox:request-invalid` lines per invalid streak (default DEFAULT_INBOX_INVALID_LOG_MAX). */
+  invalidLogMax?: number
+  /** Largest readable request file in bytes (default DEFAULT_INBOX_MAX_REQUEST_BYTES). */
+  maxRequestBytes?: number
+}
+
+/** Inbox options from the operator environment; an invalid knob throws ConfigError. */
+export function inboxOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): InboxOptions {
+  return { invalidLogMax: inboxInvalidLogMax(env), maxRequestBytes: inboxMaxRequestBytes(env) }
 }
 
 /** An answer whose write failed: kept in memory and retried each tick until it lands or expires. */
@@ -1391,7 +1460,6 @@ interface PendingResponse {
   producedAt: number
   /** Last errno token, for the drop line. */
   code: string
-  retrying: boolean
 }
 
 // startInbox is exported as a test seam (the git plugin injects `env` for the
@@ -1408,6 +1476,8 @@ export function startInbox(
   const now = options.now ?? Date.now
   const requestTimeoutMs = options.requestTimeoutMs ?? INBOX_REQUEST_TIMEOUT_MS
   const responsePollMs = options.responsePollMs ?? RESPONSE_POLL_MS
+  const invalidLogMax = options.invalidLogMax ?? DEFAULT_INBOX_INVALID_LOG_MAX
+  const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_INBOX_MAX_REQUEST_BYTES
   /** Requests whose question is in flight to the target session. */
   const processing = new Set<string>()
   /** Answers produced but not yet written; the id stays out of re-processing meanwhile. */
@@ -1420,13 +1490,18 @@ export function startInbox(
    * when the file leaves the directory listing, so memory stays bounded.
    */
   const invalidRequests = new Map<string, string>()
+  // Bounded invalid-request logging: counts for the current streak (the
+  // continuous presence of at least one tracked invalid file).
+  let invalidLogged = 0
+  let invalidSuppressed = 0
+  let tickRunning = false
   let disposed = false
   // One log line per failure streak (a success ends it).
   let registryReadFailing = false
   let inboxListFailing = false
   const messagesDir = getMessagesDir(env)
 
-  /** Writes the response; a failure keeps the answer pending (log + condition once per streak). */
+  /** Writes the response; a failure keeps the answer pending (one log line per failed answer, the condition once per transition). */
   const writeResponse = async (requestId: string, response: FileResponse, retry: boolean): Promise<void> => {
     const path = join(messagesDir, `${requestId}.res.json`)
     try {
@@ -1438,7 +1513,7 @@ export function startInbox(
         known.code = code
         return
       }
-      pending.set(requestId, { response, producedAt: now(), code, retrying: false })
+      pending.set(requestId, { response, producedAt: now(), code })
       deps.log("inbox:response-write-fail", {
         requestId: escapeControl(requestId),
         ...fsFailureFields(err, path, RESPONSE_WRITE_REMEDIATION),
@@ -1471,17 +1546,11 @@ export function startInbox(
 
   const retryPendingResponses = async (): Promise<void> => {
     for (const [requestId, entry] of [...pending]) {
-      if (entry.retrying) continue
       if (now() - entry.producedAt >= requestTimeoutMs) {
         dropResponse(requestId, entry)
         continue
       }
-      entry.retrying = true
-      try {
-        await writeResponse(requestId, entry.response, true)
-      } finally {
-        entry.retrying = false
-      }
+      await writeResponse(requestId, entry.response, true)
     }
   }
 
@@ -1512,22 +1581,44 @@ export function startInbox(
     }
   }
 
-  /** Log an invalid request once per distinct judgement key (log-only; the writer owns the fix). */
+  /** Stop tracking an invalid file; when none remain the streak ends with one summary line. */
+  const forgetInvalidRequest = (file: string): void => {
+    if (!invalidRequests.delete(file) || invalidRequests.size > 0) return
+    deps.log("inbox:request-invalid-streak-end", { logged: invalidLogged, suppressed: invalidSuppressed })
+    invalidLogged = 0
+    invalidSuppressed = 0
+  }
+
+  /**
+   * Track an invalid request file and log it once per distinct judgement key
+   * (log-only; the writer owns the fix). At most `invalidLogMax` lines per
+   * streak: the first overflow logs one `inbox:request-invalid-suppressed`
+   * line and the rest are only counted for the streak-end summary. The
+   * tracking entry is always set, so the unchanged-signature skip keeps working.
+   */
   const noteInvalidRequest = (file: string, key: string, fields: Record<string, unknown>): void => {
     if (invalidRequests.get(file) === key) return
     invalidRequests.set(file, key)
-    deps.log("inbox:request-invalid", {
-      file: escapeControl(file),
-      component: PLUGIN_ID,
-      ...fields,
-      remediation: REQUEST_INVALID_REMEDIATION,
-    })
+    if (invalidLogged < invalidLogMax) {
+      invalidLogged += 1
+      deps.log("inbox:request-invalid", {
+        file: escapeControl(file),
+        component: PLUGIN_ID,
+        ...fields,
+        remediation: REQUEST_INVALID_REMEDIATION,
+      })
+      return
+    }
+    if (invalidSuppressed === 0) {
+      deps.log("inbox:request-invalid-suppressed", { component: PLUGIN_ID, cap: invalidLogMax })
+    }
+    invalidSuppressed += 1
   }
 
   /** A present request file that cannot be read: ENOENT means it vanished, anything else is logged once per streak. */
   const unreadableRequest = (file: string, err: unknown): undefined => {
     if ((err as { code?: unknown } | null)?.code === "ENOENT") {
-      invalidRequests.delete(file)
+      forgetInvalidRequest(file)
       return undefined
     }
     const code = errnoOrName(err)
@@ -1535,35 +1626,79 @@ export function startInbox(
     return undefined
   }
 
+  /** Signature key of a stat result: an unchanged key means the same content was already judged. */
+  const signatureOf = (st: Stats): string => `sig:${st.size}:${st.mtimeMs}`
+
   /**
-   * Read and judge one request file. Returns the request only when it is
-   * valid; an invalid file with an unchanged signature (stat taken before the
-   * read, so a concurrent rewrite is re-judged next tick) is skipped unread.
+   * Read at most `maxRequestBytes + 1` bytes through an opened handle: the
+   * handle is re-checked with fstat (the file may have been swapped after the
+   * lstat) and opened O_NONBLOCK|O_NOFOLLOW so a FIFO or symlink raced into
+   * place cannot block or redirect the open.
    */
-  const readRequest = async (file: string, requestId: string): Promise<FileRequest | undefined> => {
+  const readBounded = async (path: string): Promise<{ raw: string; signature: string } | InvalidRequestCause> => {
+    const handle = await fs.open(path, O_RDONLY | (O_NONBLOCK ?? 0) | (O_NOFOLLOW ?? 0))
+    try {
+      const st = await handle.stat()
+      const signature = signatureOf(st)
+      if (!st.isFile()) return "not a regular file"
+      if (st.size > maxRequestBytes) return "too large"
+      const buffer = Buffer.alloc(Math.min(st.size, maxRequestBytes) + 1)
+      let total = 0
+      while (total < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null)
+        if (bytesRead === 0) break
+        total += bytesRead
+      }
+      if (total > maxRequestBytes) return "too large"
+      return { raw: buffer.toString("utf8", 0, total), signature }
+    } finally {
+      await handle.close()
+    }
+  }
+
+  /**
+   * Judge one request file; returns the request only when it is valid. The
+   * lstat comes first and nothing that is not a small regular file is ever
+   * opened. An invalid file with an unchanged signature is skipped unread
+   * (stat taken before the read, so a concurrent rewrite is re-judged next tick).
+   */
+  const readRequest = async (file: string): Promise<FileRequest | undefined> => {
     const path = join(messagesDir, file)
     let signature: string
     let raw: string
     try {
-      const st = await fs.stat(path)
-      signature = `sig:${st.size}:${st.mtimeMs}`
+      const st = await fs.lstat(path)
+      signature = signatureOf(st)
       if (invalidRequests.get(file) === signature) return undefined
-      raw = await fs.readFile(path, "utf8")
+      if (!st.isFile()) {
+        noteInvalidRequest(file, signature, { causeClass: "not a regular file" })
+        return undefined
+      }
+      if (st.size > maxRequestBytes) {
+        noteInvalidRequest(file, signature, { causeClass: "too large" })
+        return undefined
+      }
+      const read = await readBounded(path)
+      if (typeof read === "string") {
+        noteInvalidRequest(file, signature, { causeClass: read })
+        return undefined
+      }
+      raw = read.raw
     } catch (err: unknown) {
       return unreadableRequest(file, err)
     }
-    const judged = judgeRequest(requestId, raw)
+    const judged = judgeRequest(raw)
     if (!judged.ok) {
       noteInvalidRequest(file, signature, { causeClass: judged.causeClass })
       return undefined
     }
-    invalidRequests.delete(file)
+    forgetInvalidRequest(file)
     return judged.request
   }
 
   const prune = (files: readonly string[]): void => {
     const present = new Set(files)
-    for (const file of [...invalidRequests.keys()]) if (!present.has(file)) invalidRequests.delete(file)
+    for (const file of [...invalidRequests.keys()]) if (!present.has(file)) forgetInvalidRequest(file)
     for (const requestId of [...abandoned]) if (!present.has(`${requestId}${REQUEST_SUFFIX}`)) abandoned.delete(requestId)
   }
 
@@ -1593,8 +1728,17 @@ export function startInbox(
     }
   }
 
+  /** One poll. An overlapping run is skipped, not queued, so a stuck run cannot stack up. */
   const tick = async (): Promise<void> => {
-    if (disposed) return
+    if (disposed || tickRunning) return
+    tickRunning = true
+    try {
+      await runTick()
+    } finally {
+      tickRunning = false
+    }
+  }
+  const runTick = async (): Promise<void> => {
     await retryPendingResponses()
     const files = await listMessages()
     if (!files) return
@@ -1604,7 +1748,7 @@ export function startInbox(
       const requestId = file.slice(0, -REQUEST_SUFFIX.length)
       if (processing.has(requestId) || pending.has(requestId) || abandoned.has(requestId)) continue
       if (files.includes(`${requestId}.res.json`)) continue
-      const req = await readRequest(file, requestId)
+      const req = await readRequest(file)
       if (!req) continue
       let entry: RegistryEntry | undefined
       try {
@@ -1774,6 +1918,7 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
     retryMs: streamRetryMs(env),
     healthyMs: streamHealthyMs(env),
   }
+  const inboxOptions = inboxOptionsFromEnv(env)
   const titleAttempts = new Set<string>()
   const sessionGet = ctx.session.get
   const sessionUpdate = ctx.session.update
@@ -1828,7 +1973,7 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
   })
 
   // Inbox watcher for entries this plugin owns.
-  startInbox(ctx, deps, env, onDispose)
+  startInbox(ctx, deps, env, onDispose, inboxOptions)
 
   // Name-based lookup tool.
   await ctx.tool.transform((editor) => {
