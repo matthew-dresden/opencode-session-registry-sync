@@ -16,6 +16,7 @@ import assert from "node:assert/strict"
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -33,6 +34,7 @@ import plugin, {
   createLogSink,
   createLogger,
   getRegistryPath,
+  getStateDir,
   handleSessionEvent,
   readIntegerEnv,
   readRegistry,
@@ -150,6 +152,16 @@ async function awaitReady(ready: Promise<void>, what: string): Promise<void> {
   } finally {
     clearTimeout(timer)
   }
+}
+
+/** runEventLoop with a failure deadline so a regression fails with a label instead of hanging. */
+function runLoopBounded(...args: Parameters<typeof runEventLoop>): Promise<void> {
+  return awaitReady(runEventLoop(...args), "event loop to finish")
+}
+
+/** superviseEventLoop with a failure deadline. */
+function superviseBounded(...args: Parameters<typeof superviseEventLoop>): Promise<void> {
+  return awaitReady(superviseEventLoop(...args), "supervised event loop to finish")
 }
 
 /**
@@ -461,9 +473,9 @@ describe("event stream death is recovered or loud", () => {
     const fake = fakeEvents([throwOnSubscribe, yieldThenPark(done.resolve, createdEvent("ses_a", "alpha"))])
     const controller = new AbortController()
     const loop = runEventLoop(fake.events, deps, controller.signal, FAST)
-    await Promise.race([done.promise, loop])
+    await awaitReady(Promise.race([done.promise, loop]), "stream parked after its events were handled")
     controller.abort()
-    await loop
+    await awaitReady(loop, "loop to end after abort")
 
     assert.equal(fake.calls(), 2)
     assert.equal((await readRegistry()).sessions.ses_a?.name, "alpha")
@@ -481,9 +493,9 @@ describe("event stream death is recovered or loud", () => {
     const fake = fakeEvents([endCleanly, endCleanly, yieldThenPark(done.resolve, createdEvent("ses_b", "beta"))])
     const controller = new AbortController()
     const loop = runEventLoop(fake.events, deps, controller.signal, FAST)
-    await Promise.race([done.promise, loop])
+    await awaitReady(Promise.race([done.promise, loop]), "stream parked after its events were handled")
     controller.abort()
-    await loop
+    await awaitReady(loop, "loop to end after abort")
 
     assert.equal(fake.calls(), 3)
     assert.equal((await readRegistry()).sessions.ses_b?.name, "beta")
@@ -503,7 +515,7 @@ describe("event stream death is recovered or loud", () => {
     const { deps, stderr, health, logs } = makeHarness()
     const fake = fakeEvents([throwOnSubscribe, throwDuringIteration, endCleanly])
     const controller = new AbortController()
-    await runEventLoop(fake.events, deps, controller.signal, { maxRetries: 2, retryMs: 1 })
+    await runLoopBounded(fake.events, deps, controller.signal, { maxRetries: 2, retryMs: 1 })
 
     assert.equal(fake.calls(), 3, "no subscribe call after the stream is declared dead")
     assert.deepEqual(codes(health), ["event-stream-dead"])
@@ -542,7 +554,7 @@ describe("event stream death is recovered or loud", () => {
   test("maxRetries 0: the first failure is immediately fatal", async () => {
     const { deps, health } = makeHarness()
     const fake = fakeEvents([throwOnSubscribe])
-    await runEventLoop(fake.events, deps, new AbortController().signal, { maxRetries: 0, retryMs: 0 })
+    await runLoopBounded(fake.events, deps, new AbortController().signal, { maxRetries: 0, retryMs: 0 })
     assert.equal(fake.calls(), 1)
     assert.deepEqual(codes(health), ["event-stream-dead"])
   })
@@ -559,9 +571,9 @@ describe("event stream death is recovered or loud", () => {
     ])
     const controller = new AbortController()
     const loop = runEventLoop(fake.events, deps, controller.signal, FAST)
-    await started.promise
+    await awaitReady(started.promise, "stream subscribed")
     controller.abort()
-    await loop
+    await awaitReady(loop, "loop to end after abort")
 
     assert.equal(fake.calls(), 1)
     assert.deepEqual(health.snapshot(), [])
@@ -597,7 +609,7 @@ describe("event stream death is recovered or loud", () => {
     const fake = fakeEvents([])
     const controller = new AbortController()
     controller.abort()
-    await runEventLoop(fake.events, deps, controller.signal, FAST)
+    await runLoopBounded(fake.events, deps, controller.signal, FAST)
     assert.equal(fake.calls(), 0)
     assert.deepEqual(health.snapshot(), [])
     assert.deepEqual(stderr, [])
@@ -639,7 +651,7 @@ describe("stream health window", () => {
       aliveThenThrow(clock, 0, createdEvent("ses_2", "two")),
       aliveThenThrow(clock, 0, createdEvent("ses_3", "three")),
     ])
-    await runEventLoop(fake.events, deps, new AbortController().signal, {
+    await runLoopBounded(fake.events, deps, new AbortController().signal, {
       maxRetries: 2,
       retryMs: 0,
       healthyMs: HEALTHY_MS,
@@ -679,9 +691,9 @@ describe("stream health window", () => {
       healthyMs: HEALTHY_MS,
       now: clock.now,
     })
-    await Promise.race([done.promise, loop])
+    await awaitReady(Promise.race([done.promise, loop]), "stream parked after its events were handled")
     controller.abort()
-    await loop
+    await awaitReady(loop, "loop to end after abort")
 
     assert.equal(fake.calls(), 4)
     assert.deepEqual(health.snapshot(), [])
@@ -696,7 +708,7 @@ describe("stream health window", () => {
     const clock = fakeClock()
     const { deps, health } = makeHarness()
     const fake = fakeEvents([throwOnSubscribe, aliveThenThrow(clock, HEALTHY_MS - 1)])
-    await runEventLoop(fake.events, deps, new AbortController().signal, {
+    await runLoopBounded(fake.events, deps, new AbortController().signal, {
       maxRetries: 1,
       retryMs: 0,
       healthyMs: HEALTHY_MS,
@@ -935,6 +947,35 @@ describe("stream knobs", () => {
   })
 })
 
+describe("an unresolvable state dir fails startup with a plain Error", () => {
+  const MESSAGE = "session-registry-sync: neither XDG_STATE_HOME nor HOME is set"
+
+  test("getStateDir({}) throws a plain Error naming both variables", () => {
+    assert.throws(
+      () => getStateDir({}),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.ok(!(err instanceof ConfigError), "not a ConfigError")
+        assert.equal(err.message, MESSAGE)
+        return true
+      },
+    )
+  })
+
+  test("plugin.setup rejects with the same plain Error and creates no files", async () => {
+    delete process.env.SESSION_REGISTRY_SYNC_STATE_DIR
+    delete process.env.XDG_STATE_HOME
+    delete process.env.HOME
+    await assert.rejects(plugin.setup(parkedCtx()), (err: unknown) => {
+      assert.ok(err instanceof Error)
+      assert.ok(!(err instanceof ConfigError), "not a ConfigError")
+      assert.equal(err.message, MESSAGE)
+      return true
+    })
+    assert.deepEqual(readdirSync(stateDir), [], "no registry or log file may be created")
+  })
+})
+
 describe("graceful shutdown", () => {
   test("dispose flushes every queued log line before resolving", async () => {
     const dispose = await plugin.setup(parkedCtx())
@@ -1007,6 +1048,41 @@ describe("a throwing sink or stderr writer cannot poison the logger chain", () =
     assert.ok(lastResort.lines[0]?.includes("sink bug") === false, "raw error messages never reach the line")
   })
 
+  test("last-resort line is once per handler-failure streak: a successful handler call ends the streak", async () => {
+    const dir = join(stateDir, "logstate")
+    const lastResort = captureProcessStderr(LAST_RESORT_PREFIX)
+    // Handler call numbers 1-2 throw, 3-4 succeed, 5-6 throw again.
+    const throwingCalls = new Set([1, 2, 5, 6])
+    let calls = 0
+    const log = createLogger(dir, {
+      onFailure: () => {},
+      onSuccess: () => {
+        calls += 1
+        if (throwingCalls.has(calls)) throw new Error("sink bug")
+      },
+    })
+
+    log("a")
+    log("b")
+    await log.idle()
+    assert.equal(lastResort.lines.length, 1, "first streak: one line for two throwing calls")
+
+    log("c")
+    log("d")
+    await log.idle()
+    assert.equal(lastResort.lines.length, 1, "no new line while the handler succeeds")
+
+    log("e")
+    log("f")
+    await log.idle()
+    assert.equal(lastResort.lines.length, 2, "a new streak after a success reports again")
+    const events = readFileSync(join(dir, LOG_FILENAME), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l).event)
+    assert.deepEqual(events, ["a", "b", "c", "d", "e", "f"])
+  })
+
   test("throwing onFailure handler: chain stays alive and later writes land", async () => {
     const dir = join(stateDir, "logstate")
     const lastResort = captureProcessStderr(LAST_RESORT_PREFIX)
@@ -1053,7 +1129,7 @@ describe("an unexpected event-loop failure is loud, never an unhandled rejection
     const controller = new AbortController()
     const fake = fakeEvents([yieldThenPark(() => controller.abort())])
     const { rejections } = await withRejectionWatch(() =>
-      superviseEventLoop(fake.events, deps, controller.signal, { ...FAST, now: throwingClock }),
+      superviseBounded(fake.events, deps, controller.signal, { ...FAST, now: throwingClock }),
     )
 
     assert.deepEqual(rejections, [])
@@ -1078,7 +1154,7 @@ describe("an unexpected event-loop failure is loud, never an unhandled rejection
     const controller = new AbortController()
     const fake = fakeEvents([yieldThenPark(() => controller.abort())])
     const { rejections } = await withRejectionWatch(() =>
-      superviseEventLoop(fake.events, deps, controller.signal, { ...FAST, now: throwingClock }),
+      superviseBounded(fake.events, deps, controller.signal, { ...FAST, now: throwingClock }),
     )
 
     assert.deepEqual(rejections, [])
@@ -1095,7 +1171,7 @@ describe("an unexpected event-loop failure is loud, never an unhandled rejection
     const lastResort = captureProcessStderr(LAST_RESORT_PREFIX)
     const fake = fakeEvents([throwOnSubscribe])
     const { rejections } = await withRejectionWatch(() =>
-      runEventLoop(fake.events, deps, new AbortController().signal, { ...FAST, maxRetries: 0 }),
+      runLoopBounded(fake.events, deps, new AbortController().signal, { ...FAST, maxRetries: 0 }),
     )
     assert.deepEqual(rejections, [])
     assert.deepEqual(codes(health), ["event-stream-dead"])
@@ -1242,7 +1318,7 @@ describe("cause tokens and paths cannot forge or split loud lines", () => {
         throw evil
       },
     ])
-    await runEventLoop(fake.events, deps, new AbortController().signal, { ...FAST, maxRetries: 0 })
+    await runLoopBounded(fake.events, deps, new AbortController().signal, { ...FAST, maxRetries: 0 })
 
     assert.equal(stderr.length, 1)
     assert.ok(!stderr[0]?.includes("\n"), "the stderr line must be a single line")
@@ -1262,7 +1338,7 @@ describe("cause tokens and paths cannot forge or split loud lines", () => {
         throw Object.assign(new Error("x"), { code: "ECONNRESET" })
       },
     ])
-    await runEventLoop(fake.events, deps, new AbortController().signal, { ...FAST, maxRetries: 0 })
+    await runLoopBounded(fake.events, deps, new AbortController().signal, { ...FAST, maxRetries: 0 })
     assert.ok(stderr[0]?.includes("(last: ECONNRESET)"), stderr[0])
   })
 

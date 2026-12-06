@@ -76,9 +76,9 @@ allowlist; `prepublishOnly` gates a registry publish on a clean compile.
   never throw into the host: they are logged, and the conditions listed under
   "Failure visibility" are additionally reported loudly. An invalid
   configuration value (the heartbeat or stream knobs) is the exception: it
-  fails plugin startup with a `ConfigError`, and startup also fails when no
-  state dir can be resolved (neither `XDG_STATE_HOME` nor `HOME` set). A corrupt or unreadable registry
-  is never overwritten.
+  fails plugin startup with a `ConfigError`, and startup also fails with a
+  plain `Error` when no state dir can be resolved (neither `XDG_STATE_HOME`
+  nor `HOME` set). A corrupt or unreadable registry is never overwritten.
 - Registers the `find_session` tool: resolves another session by name to its
   registry entry (sessionId, directory, summary, device, rename trail).
 - Runs a file-inbox watcher for registry entries this plugin owns (keyed on
@@ -89,9 +89,9 @@ allowlist; `prepublishOnly` gates a registry publish on a clean compile.
 
 Runtime failures never throw into the host; an invalid configuration value
 (see the Configuration table) instead fails plugin startup with a
-`ConfigError` (as does an unresolvable state dir). These never fail silently: registry
-reads during event sync, `find_session` and the inbox; the event stream; and
-the diagnostic log. When one of them impairs sync or its diagnostics, the
+`ConfigError`; startup also fails with a plain `Error` when no state dir can
+be resolved. These never fail silently: registry reads during event sync,
+`find_session` and the inbox; the event stream; and the diagnostic log. When one of them impairs sync or its diagnostics, the
 plugin reports it through two operator-visible channels:
 
 1. One stderr line per transition (not per event):
@@ -176,7 +176,7 @@ Security gates:
 
 | Path | Purpose |
 |---|---|
-| `src/index.ts` | The plugin (single source file, ported verbatim from the monorepo) |
+| `src/index.ts` | The plugin (single-source: all plugin logic lives in this one file) |
 | `tests/registry-sync.test.ts` | Registration and rename-trail behavior tests |
 | `tests/loud-failure.test.ts` | Loud-failure tests: corrupt/unreadable registry, event-stream death and recovery, log-sink failure, stream knobs |
 | `tests/name-lookup.test.ts` | `lookupByName` behavior tests (exact, case-insensitive, ambiguous, missing) |

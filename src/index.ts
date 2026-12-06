@@ -57,9 +57,10 @@
  * (handleSessionEvent returns null and logs `sync:fail`; tool-level failures
  * return readable error strings). The one exception is configuration: an
  * invalid operator-supplied environment value (heartbeat or stream knobs)
- * fails plugin startup with a ConfigError, and so does a state dir that
- * cannot be resolved (neither XDG_STATE_HOME nor HOME set). Conditions that impair sync or its diagnostics are also
- * surfaced loudly to the operator: one
+ * fails plugin startup with a ConfigError; startup also fails, with a plain
+ * Error, when no state dir can be resolved (neither XDG_STATE_HOME nor HOME
+ * set). Conditions that impair sync or its diagnostics are also surfaced
+ * loudly to the operator: one
  * `session-registry-sync: DEGRADED <code>: <detail>` stderr line per
  * transition and a WARNING banner prepended to every `find_session` result
  * (SyncHealth keeps the active conditions in process; its snapshot is
