@@ -72,10 +72,13 @@ allowlist; `prepublishOnly` gates a registry publish on a clean compile.
 - V2 plugin shape: `export default { id: "session-registry-sync", setup }`.
 - Subscribes to `session.created`, `session.renamed`, `session.updated`,
   `session.deleted` and syncs the registry on each event. A dropped or
-  cleanly ended event stream is resubscribed with backoff. Failures never
-  throw into the host: they are logged, and the conditions listed under
-  "Failure visibility" are additionally reported loudly. A corrupt or
-  unreadable registry is never overwritten.
+  cleanly ended event stream is resubscribed with backoff. Runtime failures
+  never throw into the host: they are logged, and the conditions listed under
+  "Failure visibility" are additionally reported loudly. An invalid
+  configuration value (the heartbeat or stream knobs) is the exception: it
+  fails plugin startup with a `ConfigError`, and startup also fails when no
+  state dir can be resolved (neither `XDG_STATE_HOME` nor `HOME` set). A corrupt or unreadable registry
+  is never overwritten.
 - Registers the `find_session` tool: resolves another session by name to its
   registry entry (sessionId, directory, summary, device, rename trail).
 - Runs a file-inbox watcher for registry entries this plugin owns (keyed on
@@ -84,7 +87,9 @@ allowlist; `prepublishOnly` gates a registry publish on a clean compile.
 
 ## Failure visibility
 
-Failures never throw into the host. These never fail silently: registry
+Runtime failures never throw into the host; an invalid configuration value
+(see the Configuration table) instead fails plugin startup with a
+`ConfigError` (as does an unresolvable state dir). These never fail silently: registry
 reads during event sync, `find_session` and the inbox; the event stream; and
 the diagnostic log. When one of them impairs sync or its diagnostics, the
 plugin reports it through two operator-visible channels:

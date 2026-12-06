@@ -55,6 +55,8 @@ const MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
 const RETRY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_RETRY_MS"
 const HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
 const HEALTHY_MS_DEFAULT = 60_000
+/** Backoff far beyond any test run: it can only end through abort, never by elapsing. */
+const NEVER_ELAPSING_RETRY_MS = 60 * 60 * 1000
 /** Failure deadline for deferred readiness waits (a hang becomes a clear assertion). */
 const READY_TIMEOUT_VAR = "SESSION_REGISTRY_SYNC_TEST_READY_TIMEOUT_MS"
 const READY_TIMEOUT_DEFAULT_MS = 10_000
@@ -288,6 +290,24 @@ describe("corrupt registry is loud", () => {
       assert.deepEqual(health.snapshot(), [])
     })
 
+    test(`find_session logs a structured find_session:fail record with typed fields only: ${c.name}`, async () => {
+      const path = getRegistryPath()
+      writeFileSync(path, c.content)
+      const { deps, logs } = makeHarness()
+
+      await createFindSessionTool(deps).execute({ name: "anything" }, { sessionID: "ses_self" })
+
+      const fails = logs.filter((l) => l.event === "find_session:fail")
+      assert.equal(fails.length, 1)
+      const fields = fails[0]?.fields ?? {}
+      assert.equal(fields.error, "RegistryCorruptError")
+      assert.equal(fields.path, path)
+      assert.equal(fields.causeClass, c.cause)
+      assert.equal(fields.component, "session-registry-sync")
+      assert.equal(fields.remediation, REGISTRY_REMEDIATION)
+      assert.ok(!JSON.stringify(fields).includes(MARKER), "log fields must not echo file content")
+    })
+
     test(`find_session carries the banner, path and remediation, and clears after repair: ${c.name}`, async () => {
       const path = getRegistryPath()
       writeFileSync(path, c.content)
@@ -343,11 +363,20 @@ describe("corrupt registry is loud", () => {
     assert.ok(caught.message.includes("EISDIR"))
     assert.ok(caught.message.includes(caught.remediation))
 
-    const { deps, stderr, health } = makeHarness()
+    const { deps, stderr, health, logs } = makeHarness()
     assert.equal(await handleSessionEvent(createdEvent("ses_1", "alpha"), deps), null)
     assert.deepEqual(codes(health), ["registry-unreadable"])
     assert.equal(stderr.length, 1)
     assert.ok(stderr[0]?.includes("EISDIR"))
+    const fails = logs.filter((l) => l.event === "sync:fail")
+    assert.equal(fails.length, 1)
+    const fields = fails[0]?.fields ?? {}
+    assert.equal(fields.error, "RegistryReadError")
+    assert.equal(fields.path, path)
+    assert.equal(fields.code, "EISDIR")
+    assert.equal(fields.component, "session-registry-sync")
+    assert.equal(typeof fields.remediation, "string")
+    assert.ok(String(fields.remediation).length > 0, "remediation must be non-empty")
   })
 
   test("a missing registry is still an empty registry, not a degraded condition", async () => {
@@ -546,7 +575,16 @@ describe("event stream death is recovered or loud", () => {
       if (record.event === "event:stream-fail") controller.abort()
     })
     const fake = fakeEvents([throwOnSubscribe])
-    await runEventLoop(fake.events, deps, controller.signal, { maxRetries: 3, retryMs: 60_000 })
+    // Abort-driven: the backoff is a sentinel that never elapses, only the abort can end the delay.
+    // The deadline turns a regression (abort not ending the delay) into a clear failure, not a hang.
+    await awaitReady(
+      runEventLoop(fake.events, deps, controller.signal, {
+        maxRetries: 3,
+        retryMs: NEVER_ELAPSING_RETRY_MS,
+        healthyMs: HEALTHY_MS_DEFAULT,
+      }),
+      "abort ends the retry delay",
+    )
 
     assert.equal(fake.calls(), 1)
     assert.deepEqual(health.snapshot(), [])
@@ -1118,45 +1156,73 @@ describe("an unreadable registry stops the event before title claiming or sessio
 // ---------------------------------------------------------------------------
 
 describe("inbox registry-read failures", () => {
-  test("many ticks give one log line and one stderr line per streak; a successful read clears it", async () => {
-    const env = { ...process.env, SESSION_REGISTRY_SYNC_STATE_DIR: stateDir }
-    const messages = join(stateDir, "messages")
-    mkdirSync(messages)
-    writeFileSync(
-      join(messages, "req_1.req.json"),
-      JSON.stringify({ requestId: "req_1", toSessionId: "ses_x", question: "hello" }),
-    )
-    const path = getRegistryPath()
-    writeFileSync(path, `{ ${MARKER} not json`)
-    const { deps, stderr, logs, health } = makeHarness()
-    const disposers: Array<() => Promise<void>> = []
-    const tick = startInbox(parkedCtx(), deps, env, (task) => disposers.push(task))
-    const failLogs = (): LogRecord[] => logs.filter((l) => l.event === "inbox:registry-read-fail")
-    try {
-      for (let i = 0; i < 5; i += 1) await tick()
-      assert.equal(failLogs().length, 1, "one log line for the whole streak")
-      assert.equal(failLogs()[0]?.fields.error, "RegistryCorruptError")
-      assert.equal(failLogs()[0]?.fields.path, path)
-      assert.equal(failLogs()[0]?.fields.causeClass, "invalid JSON")
-      assert.ok(!JSON.stringify(failLogs()[0]?.fields).includes(MARKER), "no file content in the log")
-      assert.equal(stderr.length, 1)
-      assert.ok(stderr[0]?.startsWith("session-registry-sync: DEGRADED registry-unreadable: "))
-      assert.deepEqual(codes(health), ["registry-unreadable"])
+  const INBOX_CASES: ReadonlyArray<{
+    name: string
+    breakIt: (path: string, round: number) => void
+    expected: Record<string, unknown>
+  }> = [
+    {
+      name: "corrupt registry",
+      breakIt: (path, round) => {
+        rmSync(path, { recursive: true, force: true })
+        writeFileSync(path, `{ ${MARKER} not json round ${round}`)
+      },
+      expected: { error: "RegistryCorruptError", causeClass: "invalid JSON" },
+    },
+    {
+      name: "registry path is a directory",
+      breakIt: (path) => {
+        rmSync(path, { recursive: true, force: true })
+        mkdirSync(path)
+      },
+      expected: { error: "RegistryReadError", code: "EISDIR" },
+    },
+  ]
 
-      writeFileSync(path, validRegistryJson())
-      await tick()
-      assert.deepEqual(health.snapshot(), [], "a successful inbox registry read clears the condition")
-      assert.equal(failLogs().length, 1)
+  for (const c of INBOX_CASES) {
+    test(`many ticks give one log line and one stderr line per streak; a successful read clears it: ${c.name}`, async () => {
+      const env = { ...process.env, SESSION_REGISTRY_SYNC_STATE_DIR: stateDir }
+      const messages = join(stateDir, "messages")
+      mkdirSync(messages)
+      writeFileSync(
+        join(messages, "req_1.req.json"),
+        JSON.stringify({ requestId: "req_1", toSessionId: "ses_x", question: "hello" }),
+      )
+      const path = getRegistryPath()
+      c.breakIt(path, 1)
+      const { deps, stderr, logs, health } = makeHarness()
+      const disposers: Array<() => Promise<void>> = []
+      const tick = startInbox(parkedCtx(), deps, env, (task) => disposers.push(task))
+      const failLogs = (): LogRecord[] => logs.filter((l) => l.event === "inbox:registry-read-fail")
+      try {
+        for (let i = 0; i < 5; i += 1) await tick()
+        assert.equal(failLogs().length, 1, "one log line for the whole streak")
+        const fields = failLogs()[0]?.fields ?? {}
+        for (const [key, value] of Object.entries(c.expected)) assert.equal(fields[key], value, key)
+        assert.equal(fields.path, path)
+        assert.equal(fields.component, "session-registry-sync")
+        assert.ok(String(fields.remediation).length > 0, "remediation must be non-empty")
+        assert.ok(!JSON.stringify(fields).includes(MARKER), "no file content in the log")
+        assert.equal(stderr.length, 1)
+        assert.ok(stderr[0]?.startsWith("session-registry-sync: DEGRADED registry-unreadable: "))
+        assert.deepEqual(codes(health), ["registry-unreadable"])
 
-      writeFileSync(path, `{ ${MARKER} not json again`)
-      await tick()
-      await tick()
-      assert.equal(failLogs().length, 2, "a new streak logs again")
-      assert.equal(stderr.length, 2, "a new transition is reported again")
-    } finally {
-      await Promise.all(disposers.map((d) => d()))
-    }
-  })
+        rmSync(path, { recursive: true, force: true })
+        writeFileSync(path, validRegistryJson())
+        await tick()
+        assert.deepEqual(health.snapshot(), [], "a successful inbox registry read clears the condition")
+        assert.equal(failLogs().length, 1)
+
+        c.breakIt(path, 2)
+        await tick()
+        await tick()
+        assert.equal(failLogs().length, 2, "a new streak logs again")
+        assert.equal(stderr.length, 2, "a new transition is reported again")
+      } finally {
+        await Promise.all(disposers.map((d) => d()))
+      }
+    })
+  }
 })
 
 describe("cause tokens and paths cannot forge or split loud lines", () => {
@@ -1263,9 +1329,16 @@ describe("find_session banner shapes", () => {
   test("a registry path that is a directory: banner, path and EISDIR, and health reports registry-unreadable", async () => {
     const path = getRegistryPath()
     mkdirSync(path)
-    const { deps, health } = makeHarness()
+    const { deps, health, logs } = makeHarness()
 
     const result = await createFindSessionTool(deps).execute({ name: "x" }, { sessionID: "ses_self" })
+
+    const fails = logs.filter((l) => l.event === "find_session:fail")
+    assert.equal(fails.length, 1)
+    assert.equal(fails[0]?.fields.error, "RegistryReadError")
+    assert.equal(fails[0]?.fields.path, path)
+    assert.equal(fails[0]?.fields.code, "EISDIR")
+    assert.ok(String(fails[0]?.fields.remediation).length > 0)
 
     assert.ok(
       result.content.startsWith("WARNING: session-registry-sync degraded (registry-unreadable, since "),

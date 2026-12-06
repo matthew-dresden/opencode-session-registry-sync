@@ -53,9 +53,12 @@
  *   shape. The nested `info: Session` payload from the 2.0.x SDK types and
  *   the V1 `properties.info` shape are tolerated as fallbacks.
  *
- * Failure discipline: failures never throw into the host (handleSessionEvent
- * returns null and logs `sync:fail`; tool-level failures return readable
- * error strings). Conditions that impair sync or its diagnostics are also
+ * Failure discipline: runtime failures never throw into the host
+ * (handleSessionEvent returns null and logs `sync:fail`; tool-level failures
+ * return readable error strings). The one exception is configuration: an
+ * invalid operator-supplied environment value (heartbeat or stream knobs)
+ * fails plugin startup with a ConfigError, and so does a state dir that
+ * cannot be resolved (neither XDG_STATE_HOME nor HOME set). Conditions that impair sync or its diagnostics are also
  * surfaced loudly to the operator: one
  * `session-registry-sync: DEGRADED <code>: <detail>` stderr line per
  * transition and a WARNING banner prepended to every `find_session` result
