@@ -74,7 +74,7 @@
  *   last exhausted session has left. After the counter is removed a new streak
  *   logs `autotitle:exhausted` and reports the condition again. A restart (a
  *   new setup) resets both budgets. An id outside the allowlist has no budget:
- *   its claim is retried on every event and logged as attempt 1 (the emitted
+ *   its claim is retried on every event that reaches the claim and logged as attempt 1 (the emitted
  *   remediation text says so and is pinned verbatim).
  * - The session id sanitizing is scoped to the typed errors and the sessionId
  *   field of the autotitle:ok, autotitle:fail, autotitle:exhausted,
@@ -358,7 +358,7 @@ describe("session enrichment failure (the host lookup throws)", () => {
     assert.equal(result.content.includes("ses_banner"), false)
   })
 
-  test("an event that carries every field never calls the lookup", async () => {
+  test("a complete created event (title, directory and projectId) never calls the lookup", async () => {
     const h = makeHarness()
     let describes = 0
     h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async () => {
@@ -960,7 +960,7 @@ describe("hollow-registration guard (a NEW session lacking directory or projectI
 })
 
 describe("hollow-registration guard scope and the title as a way out of session-describe-failed", () => {
-  test("a title-only event for a failed NEW session does not clear the set: the lookup still fails and the event lacks directory and projectId", async () => {
+  test("a title-only session.renamed for a failed NEW session does not clear the set: the lookup still fails and the event lacks directory and projectId", async () => {
     const h = makeHarness()
     const seed = seedRegistry({ ses_other: { name: "other", summary: "other" } })
     const lookups = failingLookup(h, DESCRIBE_BUDGET)
@@ -969,7 +969,7 @@ describe("hollow-registration guard scope and the title as a way out of session-
 
     const outcome = await handleSessionEvent(renamedEvent("ses_tonly", "title-only"), h.deps)
 
-    assert.equal(outcome, null, "a title alone does not make the registration non-hollow")
+    assert.equal(outcome, null, "a title alone on a session.renamed does not make the registration non-hollow")
     assert.equal(lookups.calls(), 2, "the host was asked again (the budget is not spent)")
     assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION], "the session stays in the set")
     assert.equal(readRegistryText(), seed, "no entry was registered")
@@ -1321,7 +1321,7 @@ describe("host-controlled values are bounded", () => {
     assert.equal(attempts.size, 0, "no map growth for an id outside the allowlist")
     assert.deepEqual(codes(h.health), [])
     assert.equal(h.stderr.length, 0)
-    assert.equal(claims, 3, "no budget bookkeeping: every event makes its single best-effort attempt")
+    assert.equal(claims, 3, "no budget bookkeeping: every untitled event makes its single best-effort attempt")
     assert.equal(logsOf(h.logs, "autotitle:exhausted").length, 0)
     for (const f of logsOf(h.logs, "autotitle:fail")) assert.equal(f.fields.sessionId, SESSION_ID_PLACEHOLDER)
   })
