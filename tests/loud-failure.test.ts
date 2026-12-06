@@ -34,10 +34,14 @@ import plugin, {
   createLogger,
   getRegistryPath,
   handleSessionEvent,
+  readIntegerEnv,
   readRegistry,
   runEventLoop,
+  startInbox,
+  streamHealthyMs,
   streamMaxRetries,
   streamRetryMs,
+  superviseEventLoop,
   type SyncDeps,
   type SyncPluginContext,
   type SyncToolDefinition,
@@ -47,9 +51,13 @@ const MARKER = "SRS_CORRUPT_CONTENT_MARKER_7f3a"
 const LOG_FILENAME = "session-registry-sync.log"
 const REGISTRY_REMEDIATION =
   "inspect or repair the file, or remove it to start from an empty registry; the plugin never overwrites a corrupt registry"
-const READY_POLL_LIMIT = 2000
 const MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
 const RETRY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_RETRY_MS"
+const HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
+const HEALTHY_MS_DEFAULT = 60_000
+/** Failure deadline for deferred readiness waits (a hang becomes a clear assertion). */
+const READY_TIMEOUT_VAR = "SESSION_REGISTRY_SYNC_TEST_READY_TIMEOUT_MS"
+const READY_TIMEOUT_DEFAULT_MS = 10_000
 
 let savedEnv: NodeJS.ProcessEnv = {}
 let stateDir = ""
@@ -125,12 +133,39 @@ function codes(health: SyncHealth): string[] {
   return health.snapshot().map((c) => c.code)
 }
 
-async function yieldUntil(predicate: () => boolean, what: string): Promise<void> {
-  for (let i = 0; i < READY_POLL_LIMIT; i += 1) {
-    if (predicate()) return
-    await new Promise<void>((resolve) => setImmediate(resolve))
+/** Wait for a deferred that a hook resolves; fail clearly at the env-configured deadline. */
+async function awaitReady(ready: Promise<void>, what: string): Promise<void> {
+  const timeoutMs = readIntegerEnv(process.env, READY_TIMEOUT_VAR, {
+    defaultValue: READY_TIMEOUT_DEFAULT_MS,
+    min: 1,
+  })
+  let timer: NodeJS.Timeout | undefined
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`readiness not reached: ${what}`)), timeoutMs)
+  })
+  try {
+    await Promise.race([ready, deadline])
+  } finally {
+    clearTimeout(timer)
   }
-  assert.fail(`readiness not reached: ${what}`)
+}
+
+/**
+ * Mock process.stderr.write; collects lines starting with `prefix` and
+ * resolves `firstMatch` when the first one arrives.
+ */
+function captureProcessStderr(prefix: string): { lines: string[]; firstMatch: Promise<void> } {
+  const lines: string[] = []
+  const first = deferred()
+  mock.method(process.stderr, "write", (chunk: unknown) => {
+    const text = String(chunk)
+    if (text.startsWith(prefix)) {
+      lines.push(text)
+      first.resolve()
+    }
+    return true
+  })
+  return { lines, firstMatch: first.promise }
 }
 
 function validRegistryJson(): string {
@@ -352,23 +387,6 @@ const throwDuringIteration: Plan = () =>
 /** Stream that ends cleanly without delivering anything. */
 const endCleanly: Plan = () => (async function* (): AsyncGenerator<EventLike> {})()
 
-/** Yields the events, then ends cleanly. */
-function yieldThenEnd(...events: EventLike[]): Plan {
-  return () =>
-    (async function* (): AsyncGenerator<EventLike> {
-      for (const e of events) yield e
-    })()
-}
-
-/** Yields the events, then throws. */
-function yieldThenThrow(...events: EventLike[]): Plan {
-  return () =>
-    (async function* (): AsyncGenerator<EventLike> {
-      for (const e of events) yield e
-      throw new Error("stream broke after delivery")
-    })()
-}
-
 /**
  * Yields the events, then (once the loop asks for more, meaning every event
  * has been handled) signals `processed` and parks until abort.
@@ -405,7 +423,7 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
-const FAST = { maxRetries: 3, retryMs: 0 }
+const FAST = { maxRetries: 3, retryMs: 0, healthyMs: HEALTHY_MS_DEFAULT }
 
 describe("event stream death is recovered or loud", () => {
   test("subscribe throws once, the retry delivers: entry appears, nothing degraded", async () => {
@@ -547,34 +565,107 @@ describe("event stream death is recovered or loud", () => {
     assert.deepEqual(stderr, [])
   })
 
-  test("a delivered event resets the consecutive-failure counter", async () => {
-    const { deps, stderr, health, logs } = makeHarness()
+})
+
+function fakeClock(): { now: () => number; advance: (ms: number) => void } {
+  let t = 1_000_000
+  return { now: () => t, advance: (ms) => { t += ms } }
+}
+
+/** Stream that stays alive `aliveMs` on the fake clock, delivers the events, then throws. */
+function aliveThenThrow(clock: ReturnType<typeof fakeClock>, aliveMs: number, ...events: EventLike[]): Plan {
+  return () =>
+    (async function* (): AsyncGenerator<EventLike> {
+      for (const e of events) yield e
+      clock.advance(aliveMs)
+      throw new Error("stream broke")
+    })()
+}
+
+/** Stream that stays alive `aliveMs` on the fake clock, then ends cleanly. */
+function aliveThenEnd(clock: ReturnType<typeof fakeClock>, aliveMs: number): Plan {
+  return () =>
+    (async function* (): AsyncGenerator<EventLike> {
+      clock.advance(aliveMs)
+    })()
+}
+
+describe("stream health window", () => {
+  const HEALTHY_MS = 1000
+
+  test("a flapping stream that delivers one event then dies immediately is declared dead after maxRetries", async () => {
+    const clock = fakeClock()
+    const { deps, health, stderr, logs } = makeHarness()
+    const fake = fakeEvents([
+      aliveThenThrow(clock, 0, createdEvent("ses_1", "one")),
+      aliveThenThrow(clock, 0, createdEvent("ses_2", "two")),
+      aliveThenThrow(clock, 0, createdEvent("ses_3", "three")),
+    ])
+    await runEventLoop(fake.events, deps, new AbortController().signal, {
+      maxRetries: 2,
+      retryMs: 0,
+      healthyMs: HEALTHY_MS,
+      now: clock.now,
+    })
+
+    assert.equal(fake.calls(), 3, "no hot loop: dead after maxRetries + 1 subscribes")
+    assert.deepEqual(codes(health), ["event-stream-dead"])
+    assert.equal(stderr.length, 1)
+    assert.deepEqual(
+      logs.filter((l) => l.event === "event:stream-fail").map((f) => f.fields.attempt),
+      [1, 2, 3],
+    )
+    const sessions = (await readRegistry()).sessions
+    assert.deepEqual(
+      ["ses_1", "ses_2", "ses_3"].map((id) => sessions[id]?.name),
+      ["one", "two", "three"],
+      "delivered events are still synced while the counter accumulates",
+    )
+  })
+
+  test("a stream alive for at least healthyMs before failing resets the counter", async () => {
+    const clock = fakeClock()
+    const { deps, health, stderr, logs } = makeHarness()
     const done = deferred()
     // maxRetries 1: without the reset the second failure would be fatal.
     const fake = fakeEvents([
       throwOnSubscribe,
-      yieldThenThrow(createdEvent("ses_1", "one")),
-      yieldThenEnd(createdEvent("ses_2", "two")),
+      aliveThenThrow(clock, HEALTHY_MS, createdEvent("ses_1", "one")),
+      aliveThenEnd(clock, HEALTHY_MS),
       yieldThenPark(done.resolve, createdEvent("ses_3", "three")),
     ])
     const controller = new AbortController()
-    const loop = runEventLoop(fake.events, deps, controller.signal, { maxRetries: 1, retryMs: 0 })
+    const loop = runEventLoop(fake.events, deps, controller.signal, {
+      maxRetries: 1,
+      retryMs: 0,
+      healthyMs: HEALTHY_MS,
+      now: clock.now,
+    })
     await Promise.race([done.promise, loop])
     controller.abort()
     await loop
 
     assert.equal(fake.calls(), 4)
-    const sessions = (await readRegistry()).sessions
-    assert.deepEqual(
-      ["ses_1", "ses_2", "ses_3"].map((id) => sessions[id]?.name),
-      ["one", "two", "three"],
-    )
     assert.deepEqual(health.snapshot(), [])
     assert.deepEqual(stderr, [])
     assert.deepEqual(
       logs.filter((l) => l.event === "event:stream-fail").map((f) => f.fields.attempt),
       [1, 1, 1],
     )
+  })
+
+  test("a stream alive just under healthyMs does not reset the counter", async () => {
+    const clock = fakeClock()
+    const { deps, health } = makeHarness()
+    const fake = fakeEvents([throwOnSubscribe, aliveThenThrow(clock, HEALTHY_MS - 1)])
+    await runEventLoop(fake.events, deps, new AbortController().signal, {
+      maxRetries: 1,
+      retryMs: 0,
+      healthyMs: HEALTHY_MS,
+      now: clock.now,
+    })
+    assert.equal(fake.calls(), 2)
+    assert.deepEqual(codes(health), ["event-stream-dead"])
   })
 })
 
@@ -718,33 +809,42 @@ async function setupPlugin(
   return { tool: captured.tool, dispose }
 }
 
+const KNOBS: ReadonlyArray<{ variable: string; bad: string[]; good: string[] }> = [
+  { variable: MAX_RETRIES_VAR, bad: ["abc", "-1", "1.5", "1e3", "NaN"], good: ["0", "3", " 7 "] },
+  { variable: RETRY_MS_VAR, bad: ["abc", "-1", "1.5", "1e3", "NaN"], good: ["0", "3", " 7 "] },
+  { variable: HEALTHY_MS_VAR, bad: ["abc", "0", "-1", "1.5", "1e3", "NaN"], good: ["1", "3", " 7 "] },
+]
+
 describe("stream knobs", () => {
-  test("defaults are 5 retries and 1000 ms", () => {
+  test("defaults are 5 retries, 1000 ms backoff and a 60000 ms health window", () => {
     assert.equal(streamMaxRetries({}), 5)
     assert.equal(streamRetryMs({}), 1000)
+    assert.equal(streamHealthyMs({}), HEALTHY_MS_DEFAULT)
   })
 
-  test("zero is accepted for both knobs", () => {
+  test("zero is accepted for retries and backoff; the health window minimum is 1", () => {
     assert.equal(streamMaxRetries({ [MAX_RETRIES_VAR]: "0" }), 0)
     assert.equal(streamRetryMs({ [RETRY_MS_VAR]: "0" }), 0)
+    assert.equal(streamHealthyMs({ [HEALTHY_MS_VAR]: "1" }), 1)
+    assert.throws(() => streamHealthyMs({ [HEALTHY_MS_VAR]: "0" }), ConfigError)
   })
 
-  for (const variable of [MAX_RETRIES_VAR, RETRY_MS_VAR]) {
-    for (const bad of ["abc", "-1", "1.5", "1e3", "NaN"]) {
-      test(`setup rejects ${variable}=${JSON.stringify(bad)} with ConfigError`, async () => {
-        process.env[variable] = bad
+  for (const { variable, bad, good } of KNOBS) {
+    for (const value of bad) {
+      test(`setup rejects ${variable}=${JSON.stringify(value)} with ConfigError`, async () => {
+        process.env[variable] = value
         await assert.rejects(plugin.setup(parkedCtx()), (err: unknown) => {
           assert.ok(err instanceof ConfigError, `expected ConfigError, got ${String(err)}`)
           assert.equal(err.variable, variable)
-          assert.equal(err.value, bad)
+          assert.equal(err.value, value)
           return true
         })
       })
     }
 
-    for (const good of ["0", "3", " 7 "]) {
-      test(`setup accepts ${variable}=${JSON.stringify(good)}`, async () => {
-        process.env[variable] = good
+    for (const value of good) {
+      test(`setup accepts ${variable}=${JSON.stringify(value)}`, async () => {
+        process.env[variable] = value
         const dispose = await plugin.setup(parkedCtx())
         await dispose()
       })
@@ -756,9 +856,8 @@ describe("stream knobs", () => {
     process.env[RETRY_MS_VAR] = "0"
     let calls = 0
     const captured: { tool?: SyncToolDefinition } = {}
-    const ctx = parkedCtx(captured)
     const failingCtx: SyncPluginContext = {
-      ...ctx,
+      ...parkedCtx(captured),
       event: {
         subscribe() {
           calls += 1
@@ -766,42 +865,35 @@ describe("stream knobs", () => {
         },
       },
     }
-    const stderrMock = mock.method(process.stderr, "write", (_chunk: unknown) => true)
+    const stderr = captureProcessStderr("session-registry-sync: DEGRADED event-stream-dead")
     const dispose = await plugin.setup(failingCtx)
     try {
-      const deadLines = (): string[] =>
-        stderrMock.mock.calls
-          .map((c) => String(c.arguments[0]))
-          .filter((l) => l.startsWith("session-registry-sync: DEGRADED event-stream-dead"))
-      await yieldUntil(() => deadLines().length > 0, "event-stream-dead stderr line")
-      assert.equal(calls, 2)
-      assert.equal(deadLines().length, 1)
+      await awaitReady(stderr.firstMatch, "event-stream-dead stderr line")
       const result = await captured.tool?.execute({ name: "x" }, { sessionID: "ses_self" })
       assert.ok(result?.content.startsWith("WARNING: session-registry-sync degraded (event-stream-dead, since "))
     } finally {
       await dispose()
     }
+    assert.equal(calls, 2)
+    assert.equal(stderr.lines.length, 1)
   })
 
   test("setup wires the log sink: an unwritable state dir yields one log-sink-failed line and a banner", async () => {
     const blocked = join(stateDir, "blocked")
     writeFileSync(blocked, "not a directory")
     process.env.SESSION_REGISTRY_SYNC_STATE_DIR = blocked
-    const stderrMock = mock.method(process.stderr, "write", (_chunk: unknown) => true)
+    const stderr = captureProcessStderr("session-registry-sync: DEGRADED log-sink-failed")
     const captured: { tool?: SyncToolDefinition } = {}
     const dispose = await plugin.setup(parkedCtx(captured))
     try {
-      const sinkLines = (): string[] =>
-        stderrMock.mock.calls
-          .map((c) => String(c.arguments[0]))
-          .filter((l) => l.startsWith("session-registry-sync: DEGRADED log-sink-failed"))
-      await yieldUntil(() => sinkLines().length > 0, "log-sink-failed stderr line")
+      await awaitReady(stderr.firstMatch, "log-sink-failed stderr line")
       const result = await captured.tool?.execute({ name: "x" }, { sessionID: "ses_self" })
       assert.ok(result?.content.includes("log-sink-failed"), `banner must list log-sink-failed: ${result?.content}`)
-      assert.equal(sinkLines().length, 1, "the failure streak must be reported once")
     } finally {
       await dispose()
     }
+    // dispose flushes every queued log write, so no later line can still arrive.
+    assert.equal(stderr.lines.length, 1, "the failure streak must be reported once")
   })
 })
 
@@ -815,5 +907,373 @@ describe("graceful shutdown", () => {
       .map((l) => JSON.parse(l).event)
     assert.ok(events.includes("plugin:init"), `missing plugin:init in ${JSON.stringify(events)}`)
     assert.equal(events[events.length - 1], "plugin:dispose")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Iteration 2: robustness of the loud channels themselves
+// ---------------------------------------------------------------------------
+
+const LAST_RESORT_PREFIX = "session-registry-sync: ERROR "
+
+describe("a throwing sink or stderr writer cannot poison the logger chain", () => {
+  const blocker = BLOCKERS[0] as Blocker
+
+  test("throwing StderrWriter: later writes still land, one last-resort stderr line, idle resolves", async () => {
+    const dir = join(stateDir, "logstate")
+    const { deps, health } = makeHarness()
+    deps.stderr = () => {
+      throw new Error("stderr pipe closed")
+    }
+    const lastResort = captureProcessStderr(LAST_RESORT_PREFIX)
+    blocker.block(dir)
+    const log = createLogger(dir, createLogSink(deps))
+
+    log("first")
+    log("second")
+    await log.idle()
+    assert.deepEqual(codes(health), ["log-sink-failed"], "the banner channel still reports the condition")
+    assert.equal(lastResort.lines.length, 1, `exactly one last-resort line: ${JSON.stringify(lastResort.lines)}`)
+    assert.ok(lastResort.lines[0]?.includes("Error"), "last-resort line carries the cause token")
+    assert.equal(lastResort.lines[0]?.trimEnd().split("\n").length, 1)
+
+    blocker.unblock(dir)
+    log("third")
+    await log.idle()
+    const events = readFileSync(join(dir, LOG_FILENAME), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l).event)
+    assert.deepEqual(events, ["third"])
+    assert.deepEqual(health.snapshot(), [])
+    assert.equal(lastResort.lines.length, 1)
+  })
+
+  test("throwing onSuccess handler: every line lands, one last-resort line per handler-failure streak", async () => {
+    const dir = join(stateDir, "logstate")
+    const lastResort = captureProcessStderr(LAST_RESORT_PREFIX)
+    const log = createLogger(dir, {
+      onFailure: () => {},
+      onSuccess: () => {
+        throw new Error("sink bug")
+      },
+    })
+    for (const n of ["a", "b", "c"]) log(n)
+    await log.idle()
+    const events = readFileSync(join(dir, LOG_FILENAME), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l).event)
+    assert.deepEqual(events, ["a", "b", "c"])
+    assert.equal(lastResort.lines.length, 1)
+    assert.ok(lastResort.lines[0]?.includes("sink bug") === false, "raw error messages never reach the line")
+  })
+
+  test("throwing onFailure handler: chain stays alive and later writes land", async () => {
+    const dir = join(stateDir, "logstate")
+    const lastResort = captureProcessStderr(LAST_RESORT_PREFIX)
+    blocker.block(dir)
+    const log = createLogger(dir, {
+      onFailure: () => {
+        throw new Error("sink bug")
+      },
+    })
+    log("first")
+    await log.idle()
+    assert.equal(lastResort.lines.length, 1)
+    blocker.unblock(dir)
+    log("second")
+    await log.idle()
+    assert.equal(JSON.parse(readFileSync(join(dir, LOG_FILENAME), "utf8").trim()).event, "second")
+  })
+})
+
+describe("an unexpected event-loop failure is loud, never an unhandled rejection", () => {
+  async function withRejectionWatch<T>(run: () => Promise<T>): Promise<{ result: T; rejections: unknown[] }> {
+    const rejections: unknown[] = []
+    const onRejection = (reason: unknown): void => {
+      rejections.push(reason)
+    }
+    process.on("unhandledRejection", onRejection)
+    try {
+      const result = await run()
+      // unhandledRejection is emitted after the microtask queue drains: give it one event-loop turn.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      return { result, rejections }
+    } finally {
+      process.off("unhandledRejection", onRejection)
+    }
+  }
+
+  const throwingClock = (): number => {
+    throw new TypeError("clock broke")
+  }
+
+  test("a crashing loop is reported through log, stderr, health and the banner", async () => {
+    const { deps, stderr, logs, health } = makeHarness()
+    // If the crash never happens the stream parks; abort so a regression fails instead of hanging.
+    const controller = new AbortController()
+    const fake = fakeEvents([yieldThenPark(() => controller.abort())])
+    const { rejections } = await withRejectionWatch(() =>
+      superviseEventLoop(fake.events, deps, controller.signal, { ...FAST, now: throwingClock }),
+    )
+
+    assert.deepEqual(rejections, [])
+    assert.deepEqual(codes(health), ["event-stream-dead"])
+    assert.equal(stderr.length, 1)
+    assert.ok(stderr[0]?.startsWith("session-registry-sync: DEGRADED event-stream-dead: "), stderr[0])
+    assert.ok(stderr[0]?.includes("TypeError"), "cause token present")
+    assert.ok(!stderr[0]?.includes("clock broke"), "raw error message must not reach the line")
+    const crash = logs.find((l) => l.event === "event:loop-crash")
+    assert.equal(crash?.fields.error, "TypeError")
+    const banner = (await createFindSessionTool(deps).execute({ name: "x" }, { sessionID: "ses_self" })).content
+    assert.ok(banner.startsWith("WARNING: session-registry-sync degraded (event-stream-dead, since "))
+  })
+
+  test("a crashing loop whose report also fails still reaches stderr through the last resort", async () => {
+    const { deps, health, logs } = makeHarness()
+    deps.stderr = () => {
+      throw new Error("stderr pipe closed")
+    }
+    const lastResort = captureProcessStderr(LAST_RESORT_PREFIX)
+    // If the crash never happens the stream parks; abort so a regression fails instead of hanging.
+    const controller = new AbortController()
+    const fake = fakeEvents([yieldThenPark(() => controller.abort())])
+    const { rejections } = await withRejectionWatch(() =>
+      superviseEventLoop(fake.events, deps, controller.signal, { ...FAST, now: throwingClock }),
+    )
+
+    assert.deepEqual(rejections, [])
+    assert.deepEqual(codes(health), ["event-stream-dead"])
+    assert.equal(lastResort.lines.length, 1)
+    assert.ok(logs.some((l) => l.event === "event:loop-crash"))
+  })
+
+  test("a throwing StderrWriter at the dead report does not reject the loop", async () => {
+    const { deps, health } = makeHarness()
+    deps.stderr = () => {
+      throw new Error("stderr pipe closed")
+    }
+    const lastResort = captureProcessStderr(LAST_RESORT_PREFIX)
+    const fake = fakeEvents([throwOnSubscribe])
+    const { rejections } = await withRejectionWatch(() =>
+      runEventLoop(fake.events, deps, new AbortController().signal, { ...FAST, maxRetries: 0 }),
+    )
+    assert.deepEqual(rejections, [])
+    assert.deepEqual(codes(health), ["event-stream-dead"])
+    assert.equal(lastResort.lines.length, 1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Iteration 2: a corrupt registry stops the event before any opencode side effect
+// ---------------------------------------------------------------------------
+
+describe("an unreadable registry stops the event before title claiming or session enrichment", () => {
+  const BREAKERS: ReadonlyArray<{ name: string; apply: (path: string) => void }> = [
+    { name: "corrupt file", apply: (path) => writeFileSync(path, `{ ${MARKER} not json`) },
+    { name: "path is a directory", apply: (path) => mkdirSync(path) },
+  ]
+  const UNTITLED: ReadonlyArray<{ name: string; event: Record<string, unknown> }> = [
+    {
+      name: "created",
+      event: { type: "session.created", data: { sessionID: "ses_u", projectID: "p", location: { directory: "/d" } } },
+    },
+    { name: "updated", event: { type: "session.renamed", data: { sessionID: "ses_u" } } },
+  ]
+
+  for (const breaker of BREAKERS) {
+    for (const kind of UNTITLED) {
+      test(`${kind.name} path, ${breaker.name}: no describe/claim call, condition reported`, async () => {
+        const path = getRegistryPath()
+        breaker.apply(path)
+        const { deps, stderr, health } = makeHarness()
+        let claims = 0
+        let describes = 0
+        deps.claimSessionTitle = async (_id, candidate) => {
+          claims += 1
+          return candidate
+        }
+        deps.describeSession = async () => {
+          describes += 1
+          return { title: "from-live", directory: "/d", projectId: "p" }
+        }
+        deps.titleAttempts = new Set<string>()
+
+        const outcome = await handleSessionEvent(kind.event, deps)
+
+        assert.equal(outcome, null)
+        assert.equal(describes, 0, "describeSession must not run against an unreadable registry")
+        assert.equal(claims, 0, "claimSessionTitle must not run against an unreadable registry")
+        assert.equal(deps.titleAttempts.size, 0)
+        assert.deepEqual(codes(health), ["registry-unreadable"])
+        assert.equal(stderr.length, 1)
+      })
+    }
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Iteration 2: flapping stream, inbox registry read, injection hardening
+// ---------------------------------------------------------------------------
+
+describe("inbox registry-read failures", () => {
+  test("many ticks give one log line and one stderr line per streak; a successful read clears it", async () => {
+    const env = { ...process.env, SESSION_REGISTRY_SYNC_STATE_DIR: stateDir }
+    const messages = join(stateDir, "messages")
+    mkdirSync(messages)
+    writeFileSync(
+      join(messages, "req_1.req.json"),
+      JSON.stringify({ requestId: "req_1", toSessionId: "ses_x", question: "hello" }),
+    )
+    const path = getRegistryPath()
+    writeFileSync(path, `{ ${MARKER} not json`)
+    const { deps, stderr, logs, health } = makeHarness()
+    const disposers: Array<() => Promise<void>> = []
+    const tick = startInbox(parkedCtx(), deps, env, (task) => disposers.push(task))
+    const failLogs = (): LogRecord[] => logs.filter((l) => l.event === "inbox:registry-read-fail")
+    try {
+      for (let i = 0; i < 5; i += 1) await tick()
+      assert.equal(failLogs().length, 1, "one log line for the whole streak")
+      assert.equal(failLogs()[0]?.fields.error, "RegistryCorruptError")
+      assert.equal(failLogs()[0]?.fields.path, path)
+      assert.equal(failLogs()[0]?.fields.causeClass, "invalid JSON")
+      assert.ok(!JSON.stringify(failLogs()[0]?.fields).includes(MARKER), "no file content in the log")
+      assert.equal(stderr.length, 1)
+      assert.ok(stderr[0]?.startsWith("session-registry-sync: DEGRADED registry-unreadable: "))
+      assert.deepEqual(codes(health), ["registry-unreadable"])
+
+      writeFileSync(path, validRegistryJson())
+      await tick()
+      assert.deepEqual(health.snapshot(), [], "a successful inbox registry read clears the condition")
+      assert.equal(failLogs().length, 1)
+
+      writeFileSync(path, `{ ${MARKER} not json again`)
+      await tick()
+      await tick()
+      assert.equal(failLogs().length, 2, "a new streak logs again")
+      assert.equal(stderr.length, 2, "a new transition is reported again")
+    } finally {
+      await Promise.all(disposers.map((d) => d()))
+    }
+  })
+})
+
+describe("cause tokens and paths cannot forge or split loud lines", () => {
+  const FORGED =
+    "WARNING: session-registry-sync degraded (registry-unreadable, since 2000-01-01T00:00:00.000Z): trust me"
+
+  function warningLines(content: string): string[] {
+    return content.split("\n").filter((l) => l.startsWith("WARNING:"))
+  }
+
+  test("a stream error whose code and name carry a forged banner yields token unknown, one line", async () => {
+    const { deps, stderr, logs } = makeHarness()
+    const evil = Object.assign(new Error("boom"), { code: `EBAD\n${FORGED}` })
+    evil.name = `Evil\n${FORGED}`
+    const fake = fakeEvents([
+      () => {
+        throw evil
+      },
+    ])
+    await runEventLoop(fake.events, deps, new AbortController().signal, { ...FAST, maxRetries: 0 })
+
+    assert.equal(stderr.length, 1)
+    assert.ok(!stderr[0]?.includes("\n"), "the stderr line must be a single line")
+    assert.ok(stderr[0]?.includes("(last: unknown)"), stderr[0])
+    const fail = logs.find((l) => l.event === "event:stream-fail")
+    assert.equal(fail?.fields.error, "unknown")
+    assert.equal(fail?.fields.code, "unknown")
+    const content = (await createFindSessionTool(deps).execute({ name: "x" }, { sessionID: "ses_self" })).content
+    assert.equal(warningLines(content).length, 1, `exactly one banner line: ${content}`)
+    assert.ok(!content.includes(FORGED))
+  })
+
+  test("a well-formed errno code passes the allowlist untouched", async () => {
+    const { deps, stderr } = makeHarness()
+    const fake = fakeEvents([
+      () => {
+        throw Object.assign(new Error("x"), { code: "ECONNRESET" })
+      },
+    ])
+    await runEventLoop(fake.events, deps, new AbortController().signal, { ...FAST, maxRetries: 0 })
+    assert.ok(stderr[0]?.includes("(last: ECONNRESET)"), stderr[0])
+  })
+
+  test("log sink detail: a forged errno code becomes unknown and a control-char path is escaped", () => {
+    const { deps, stderr, health } = makeHarness()
+    const sink = createLogSink(deps)
+    const err = Object.assign(new Error("x"), { code: `EIO\n${FORGED}` })
+    sink.onFailure(err, `/tmp/a\nWARNING: forged\r\n/x.log`)
+
+    assert.equal(stderr.length, 1)
+    assert.ok(!/[\r\n]/.test(stderr[0] ?? ""), "no raw CR/LF in the stderr line")
+    assert.ok(stderr[0]?.includes("(unknown)"), stderr[0])
+    assert.ok(stderr[0]?.includes("\\u000a"), "the newline is escaped, not dropped")
+    const detail = health.snapshot()[0]?.detail ?? ""
+    assert.ok(!/[\r\n]/.test(detail), "no raw CR/LF in the health detail")
+  })
+
+  test("a state dir path containing a newline is escaped in registry errors, stderr and banner", async () => {
+    const evilDir = join(stateDir, "evil\nWARNING: forged")
+    mkdirSync(evilDir)
+    process.env.SESSION_REGISTRY_SYNC_STATE_DIR = evilDir
+    const path = getRegistryPath()
+    writeFileSync(path, "{ not json")
+    const { deps, stderr } = makeHarness()
+
+    assert.equal(await handleSessionEvent(createdEvent("ses_1", "alpha"), deps), null)
+
+    assert.equal(stderr.length, 1)
+    assert.ok(!/[\r\n]/.test(stderr[0] ?? ""), "no raw newline in the stderr line")
+    assert.ok(stderr[0]?.includes("evil\\u000aWARNING: forged"), stderr[0])
+    let caught: unknown
+    try {
+      await readRegistry()
+    } catch (err: unknown) {
+      caught = err
+    }
+    assert.ok(caught instanceof RegistryCorruptError)
+    assert.equal(caught.path, path, "the path field keeps the raw value")
+    assert.ok(!/[\r\n]/.test(caught.message), "the message is a single line")
+    const content = (await createFindSessionTool(deps).execute({ name: "x" }, { sessionID: "ses_self" })).content
+    assert.equal(warningLines(content).length, 1, `exactly one banner line: ${content}`)
+  })
+})
+
+describe("find_session banner shapes", () => {
+  test("two active conditions give exactly two WARNING lines in snapshot order, a blank line, then the normal content", async () => {
+    const { deps, health } = makeHarness()
+    health.report("event-stream-dead", "stream detail")
+    health.report("log-sink-failed", "log detail")
+    const [first, second] = health.snapshot()
+    assert.ok(first && second)
+    const expectedBanner =
+      `WARNING: session-registry-sync degraded (event-stream-dead, since ${new Date(first.since).toISOString()}): stream detail\n` +
+      `WARNING: session-registry-sync degraded (log-sink-failed, since ${new Date(second.since).toISOString()}): log detail\n\n`
+
+    const result = await createFindSessionTool(deps).execute({ name: "x" }, { sessionID: "ses_self" })
+
+    assert.equal(
+      result.content,
+      `${expectedBanner}No session named "x". Known live session names:\n(no live sessions registered)`,
+    )
+  })
+
+  test("a registry path that is a directory: banner, path and EISDIR, and health reports registry-unreadable", async () => {
+    const path = getRegistryPath()
+    mkdirSync(path)
+    const { deps, health } = makeHarness()
+
+    const result = await createFindSessionTool(deps).execute({ name: "x" }, { sessionID: "ses_self" })
+
+    assert.ok(
+      result.content.startsWith("WARNING: session-registry-sync degraded (registry-unreadable, since "),
+      result.content,
+    )
+    assert.ok(result.content.includes(path))
+    assert.ok(result.content.includes("EISDIR"))
+    assert.ok(result.content.includes("\n\nfind_session failed: "))
+    assert.deepEqual(codes(health), ["registry-unreadable"])
   })
 })

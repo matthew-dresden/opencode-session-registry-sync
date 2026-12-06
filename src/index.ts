@@ -53,18 +53,31 @@
  *   shape. The nested `info: Session` payload from the 2.0.x SDK types and
  *   the V1 `properties.info` shape are tolerated as fallbacks.
  *
- * Failure discipline: nothing fails silently. Per-event registry failures
- * never throw into the host (handleSessionEvent returns null and logs
- * `sync:fail`), tool-level failures return readable error strings, and every
- * condition that disables sync is also surfaced through three loud channels
- * (see SyncHealth): one `session-registry-sync: DEGRADED <code>: <detail>`
- * stderr line per transition, a health snapshot, and a WARNING banner
- * prepended to every `find_session` result. The conditions are
+ * Failure discipline: failures never throw into the host (handleSessionEvent
+ * returns null and logs `sync:fail`; tool-level failures return readable
+ * error strings). Conditions that impair sync or its diagnostics are also
+ * surfaced loudly to the operator: one
+ * `session-registry-sync: DEGRADED <code>: <detail>` stderr line per
+ * transition and a WARNING banner prepended to every `find_session` result
+ * (SyncHealth keeps the active conditions in process; its snapshot is
+ * internal, used for the banner and tests). The conditions are
  * `event-stream-dead` (the event subscription failed more than the retry
- * budget allows), `registry-unreadable` (the registry file is corrupt or
- * cannot be read; the plugin never overwrites it) and `log-sink-failed` (the
- * diagnostic log cannot be written). A dropped event stream is resubscribed
- * with backoff before it is declared dead.
+ * budget allows, or the loop crashed unexpectedly; never clears until the
+ * opencode session restarts), `registry-unreadable` (the registry file is
+ * corrupt or cannot be read during event sync, find_session or the inbox
+ * read; the plugin never overwrites it; clears on the next successful
+ * registry read) and `log-sink-failed` (the diagnostic log cannot be written;
+ * clears on the next successful append). A dropped event stream is
+ * resubscribed with backoff before it is declared dead. If a loud channel
+ * itself fails (a throwing stderr writer or log sink handler) a last-resort
+ * `session-registry-sync: ERROR ...` line goes straight to process stderr.
+ *
+ * Not yet covered by the loud channels (best-effort, a later change
+ * addresses them): registry write failures during event sync and auto-title
+ * or session-enrichment failures are logged only; the inbox directory
+ * listing, request-file read and response write failures are not surfaced.
+ * Cause tokens and embedded paths in loud output are sanitized (allowlisted
+ * tokens, escaped control characters) so no value can forge or split a line.
  */
 
 import { randomUUID } from "node:crypto"
@@ -116,8 +129,19 @@ const DEFAULT_STREAM_MAX_RETRIES = 5
  */
 const DEFAULT_STREAM_RETRY_MS = 1000
 
+/**
+ * Health window (ms): a stream that stayed alive at least this long before
+ * failing resets the consecutive-failure counter; a shorter-lived stream
+ * (even one that delivered events) keeps accumulating, so a flapping stream
+ * is eventually declared dead instead of hot-looping. Override with
+ * SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS (integer >= 1; an invalid value
+ * fails plugin startup with a ConfigError).
+ */
+const DEFAULT_STREAM_HEALTHY_MS = 60_000
+
 const STREAM_MAX_RETRIES_VAR = "SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES"
 const STREAM_RETRY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_RETRY_MS"
+const STREAM_HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
 
 /** renamedFrom trail is capped; oldest names fall off first. */
 const RENAMED_FROM_LIMIT = 10
@@ -208,6 +232,14 @@ export function streamRetryMs(env: NodeJS.ProcessEnv = process.env): number {
   return readIntegerEnv(env, STREAM_RETRY_MS_VAR, {
     defaultValue: DEFAULT_STREAM_RETRY_MS,
     min: 0,
+  })
+}
+
+/** Stream health window; an invalid SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS throws ConfigError. */
+export function streamHealthyMs(env: NodeJS.ProcessEnv = process.env): number {
+  return readIntegerEnv(env, STREAM_HEALTHY_MS_VAR, {
+    defaultValue: DEFAULT_STREAM_HEALTHY_MS,
+    min: 1,
   })
 }
 
@@ -327,7 +359,7 @@ export interface SyncToolDefinition {
 }
 
 // ---------------------------------------------------------------------------
-// Sync health: the loud channels for every condition that disables sync.
+// Sync health: the loud channels for conditions that impair sync or its diagnostics.
 // ---------------------------------------------------------------------------
 
 export type DegradedCode = "event-stream-dead" | "registry-unreadable" | "log-sink-failed"
@@ -375,10 +407,64 @@ export interface HealthChannels {
   stderr: StderrWriter
 }
 
-/** Mark a condition degraded; emits the stderr line only on a new transition. */
+// Sanitizer shared by every string that reaches a stderr line, a health
+// detail, the banner or a log cause field: cause tokens must match an
+// allowlist (otherwise the fixed token), and embedded paths have control
+// characters escaped so no value can forge or split a loud line.
+const CAUSE_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
+const UNKNOWN_CAUSE_TOKEN = "unknown"
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g
+
+/** Allowlisted cause token, or `unknown`. */
+function causeToken(raw: unknown): string {
+  return typeof raw === "string" && CAUSE_TOKEN_PATTERN.test(raw) ? raw : UNKNOWN_CAUSE_TOKEN
+}
+
+/** Escape control characters as \uXXXX so the text stays on one line. */
+function escapeControl(text: string): string {
+  return text.replace(CONTROL_CHARS, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)
+}
+
+/** errno code when present (EACCES, EISDIR...), otherwise the error class name; always allowlisted. */
+function errnoOrName(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code
+  if (typeof code === "string" && code.length > 0) return causeToken(code)
+  return causeToken(err instanceof Error ? err.name : typeof err)
+}
+
+const LAST_RESORT_REMEDIATION =
+  "diagnostics or alerts may be lost; check the stderr stream and the log sink of the opencode process"
+
+/**
+ * Last-resort direct stderr line for when a loud channel itself fails. It
+ * carries the component, an allowlisted cause token and a remediation only.
+ * If process stderr itself throws there is no channel left to report to, so
+ * that final failure is the one place it cannot be surfaced.
+ */
+function lastResortStderr(what: string, cause: unknown): void {
+  try {
+    process.stderr.write(
+      `${PLUGIN_ID}: ERROR ${what} (cause ${errnoOrName(cause)}); ${LAST_RESORT_REMEDIATION}\n`,
+    )
+  } catch {
+    // Nothing is left to report to: stderr is the last channel.
+  }
+}
+
+/**
+ * Mark a condition degraded; emits the stderr line only on a new transition.
+ * The detail is forced onto one line (control characters escaped) and a
+ * throwing stderr writer is reported through the last resort instead of
+ * propagating into the caller; the health condition is recorded first so the
+ * banner channel still shows it.
+ */
 function reportDegraded(channels: HealthChannels, code: DegradedCode, detail: string): void {
-  if (channels.health.report(code, detail)) {
-    channels.stderr(`${PLUGIN_ID}: DEGRADED ${code}: ${detail}`)
+  const safeDetail = escapeControl(detail)
+  if (!channels.health.report(code, safeDetail)) return
+  try {
+    channels.stderr(`${PLUGIN_ID}: DEGRADED ${code}: ${safeDetail}`)
+  } catch (err: unknown) {
+    lastResortStderr("stderr writer failed", err)
   }
 }
 
@@ -391,13 +477,6 @@ function degradedBanner(health: SyncHealth): string {
         `WARNING: ${PLUGIN_ID} degraded (${c.code}, since ${new Date(c.since).toISOString()}): ${c.detail}`,
     )
   return lines.length > 0 ? `${lines.join("\n")}\n\n` : ""
-}
-
-/** errno code when present (EACCES, EISDIR...), otherwise the error class name. */
-function errnoOrName(err: unknown): string {
-  const code = (err as { code?: unknown } | null)?.code
-  if (typeof code === "string" && code.length > 0) return code
-  return err instanceof Error ? err.name : typeof err
 }
 
 // ---------------------------------------------------------------------------
@@ -421,21 +500,35 @@ export type Logger = LogFn & {
  * Appends are serialized on one chain so lines keep call order and a failure
  * streak is well defined. A failed mkdir/append invokes `sink.onFailure`; a
  * successful append invokes `sink.onSuccess`. The logger never throws into
- * the caller.
+ * the caller, and a sink handler that throws is caught (last-resort stderr
+ * line, chain stays alive) so later writes still land and `idle()` resolves.
  */
 export function createLogger(stateDir: string, sink: LogSink): Logger {
   const path = join(stateDir, LOG_FILENAME)
   let tail: Promise<void> = Promise.resolve()
+  // True while the sink's own handlers keep throwing: the last-resort stderr
+  // line is emitted once per such streak, not once per log line.
+  let handlerFailing = false
   const write = async (event: string, fields: Record<string, unknown> | undefined): Promise<void> => {
+    let writeFailure: { err: unknown } | undefined
     try {
       const line = JSON.stringify({ ts: new Date().toISOString(), event, ...fields }) + "\n"
       await fs.mkdir(stateDir, { recursive: true })
       await fs.appendFile(path, line, "utf8")
     } catch (err: unknown) {
-      sink.onFailure(err, path)
-      return
+      writeFailure = { err }
     }
-    sink.onSuccess?.()
+    try {
+      if (writeFailure) sink.onFailure(writeFailure.err, path)
+      else sink.onSuccess?.()
+      handlerFailing = false
+    } catch (handlerErr: unknown) {
+      // A throwing sink must neither poison the chain nor be silent.
+      if (!handlerFailing) {
+        handlerFailing = true
+        lastResortStderr("log sink handler failed", handlerErr)
+      }
+    }
   }
   const log: LogFn = (event, fields) => {
     tail = tail.then(() => write(event, fields))
@@ -495,7 +588,9 @@ export class RegistryCorruptError extends Error {
   readonly remediation = REGISTRY_CORRUPT_REMEDIATION
 
   constructor(path: string, causeClass: RegistryCorruptCause) {
-    super(`${PLUGIN_ID}: registry file ${path} is corrupt (${causeClass}). ${REGISTRY_CORRUPT_REMEDIATION}`)
+    super(
+      `${PLUGIN_ID}: registry file ${escapeControl(path)} is corrupt (${causeClass}). ${REGISTRY_CORRUPT_REMEDIATION}`,
+    )
     this.name = "RegistryCorruptError"
     this.path = path
     this.causeClass = causeClass
@@ -510,10 +605,13 @@ export class RegistryReadError extends Error {
   readonly remediation = REGISTRY_READ_REMEDIATION
 
   constructor(path: string, code: string) {
-    super(`${PLUGIN_ID}: registry file ${path} cannot be read (${code}). ${REGISTRY_READ_REMEDIATION}`)
+    const safeCode = causeToken(code)
+    super(
+      `${PLUGIN_ID}: registry file ${escapeControl(path)} cannot be read (${safeCode}). ${REGISTRY_READ_REMEDIATION}`,
+    )
     this.name = "RegistryReadError"
     this.path = path
-    this.code = code
+    this.code = safeCode
   }
 }
 
@@ -685,14 +783,15 @@ function mergedEntry(
   }
 }
 
+/**
+ * Current registry name for a session. Registry read failures propagate (a
+ * missing file is already an empty registry), so an unreadable registry
+ * stops the event before any title claiming or session enrichment runs.
+ */
 async function entryName(sessionId: string): Promise<string | undefined> {
-  try {
-    const file = await readRegistry()
-    const entry = file.sessions[sessionId]
-    return typeof entry?.name === "string" && entry.name.length > 0 ? entry.name : undefined
-  } catch {
-    return undefined
-  }
+  const file = await readRegistry()
+  const entry = file.sessions[sessionId]
+  return typeof entry?.name === "string" && entry.name.length > 0 ? entry.name : undefined
 }
 
 async function resolveUntitledName(
@@ -1191,15 +1290,18 @@ async function askAndWaitForReply(
 
 // startInbox is exported as a test seam (the git plugin injects `env` for the
 // same reason): the validation harness exercises routing against a temp
-// registry without a live daemon.
+// registry without a live daemon. It returns the poll tick so tests drive
+// ticks deterministically instead of waiting on the interval.
 export function startInbox(
   ctx: SyncPluginContext,
   deps: SyncDeps,
   env: NodeJS.ProcessEnv,
   onDispose: (task: () => Promise<void>) => void,
-): void {
+): () => Promise<void> {
   const processing = new Set<string>()
   let disposed = false
+  // One log line per registry-read failure streak (a successful read ends it).
+  let registryReadFailing = false
   const tick = async (): Promise<void> => {
     if (disposed) return
     let files: string[]
@@ -1223,10 +1325,16 @@ export function startInbox(
       let entry: RegistryEntry | undefined
       try {
         entry = (await readRegistry(env)).sessions[req.toSessionId]
+        registryReadFailing = false
+        deps.health.clear("registry-unreadable")
       } catch (err: unknown) {
-        deps.log("inbox:registry-read-fail", {
-          error: err instanceof Error ? err.message : String(err),
-        })
+        if (!registryReadFailing) {
+          registryReadFailing = true
+          deps.log("inbox:registry-read-fail", errorFields(err))
+        }
+        if (err instanceof RegistryCorruptError || err instanceof RegistryReadError) {
+          reportDegraded(deps, "registry-unreadable", err.message)
+        }
         continue
       }
       if (!entry?.daemonId || entry.daemonId !== deps.daemonId) continue
@@ -1260,6 +1368,7 @@ export function startInbox(
     disposed = true
     clearInterval(timer)
   })
+  return tick
 }
 
 // ---------------------------------------------------------------------------
@@ -1271,16 +1380,23 @@ export interface EventLoopOptions {
   maxRetries: number
   /** Base backoff: failed attempt N waits `retryMs * N` before resubscribing. */
   retryMs: number
+  /** A stream alive at least this long (ms) before failing resets the failure counter. */
+  healthyMs: number
+  /** Clock seam (default Date.now) so the health window is testable without sleeping. */
+  now?: () => number
 }
 
 /**
  * Subscribe and sync until aborted. A throw from subscribe()/iteration, or a
  * clean end of the stream while not aborted, is a stream failure: it is
  * logged and the stream is resubscribed after `retryMs * attempt`. The
- * attempt counter resets when a new stream delivers its first event. After
- * `maxRetries` consecutive failed attempts (so `maxRetries + 1` subscribes in
- * total) the stream is declared dead through the loud channels and the loop
- * stops. Abort always ends the loop quietly.
+ * consecutive-failure counter resets only when the stream that just failed
+ * had stayed alive at least `healthyMs` since its subscribe (delivering
+ * events does not count, so a stream that delivers one event and dies
+ * immediately keeps accumulating). After `maxRetries` consecutive failed
+ * attempts (so `maxRetries + 1` subscribes in total) the stream is declared
+ * dead through the loud channels and the loop stops. Abort always ends the
+ * loop quietly.
  */
 export async function runEventLoop(
   events: SyncPluginContext["event"],
@@ -1288,32 +1404,30 @@ export async function runEventLoop(
   signal: AbortSignal,
   options: EventLoopOptions,
 ): Promise<void> {
+  const now = options.now ?? Date.now
   let attempt = 0
   while (!signal.aborted) {
     let failure: { name: string; code?: string; cleanEnd: boolean }
+    const subscribedAt = now()
     try {
-      let delivered = false
       for await (const event of events.subscribe({ signal })) {
         if (signal.aborted) return
-        if (!delivered) {
-          delivered = true
-          attempt = 0
-        }
         const outcome = await handleSessionEvent(event, deps)
         if (outcome && outcome.action !== "skipped") {
           deps.log(`event:${outcome.action}`, { sessionId: outcome.sessionId, name: outcome.name })
         }
       }
-      failure = { name: "clean stream end", cleanEnd: true }
+      failure = { name: "clean-stream-end", cleanEnd: true }
     } catch (err: unknown) {
       const code = (err as { code?: unknown } | null)?.code
       failure = {
-        name: err instanceof Error ? err.name : typeof err,
-        code: typeof code === "string" ? code : undefined,
+        name: causeToken(err instanceof Error ? err.name : typeof err),
+        code: typeof code === "string" ? causeToken(code) : undefined,
         cleanEnd: false,
       }
     }
     if (signal.aborted) return
+    if (now() - subscribedAt >= options.healthyMs) attempt = 0
     attempt += 1
     const exhausted = attempt > options.maxRetries
     const retryInMs = exhausted ? undefined : options.retryMs * attempt
@@ -1343,6 +1457,37 @@ export async function runEventLoop(
   }
 }
 
+/**
+ * runEventLoop that never rejects: an unexpected loop failure (a bug or a
+ * throwing seam, not a stream failure, which the loop handles itself) is
+ * logged and reported as `event-stream-dead` through the loud channels
+ * instead of becoming an unhandled rejection.
+ */
+export async function superviseEventLoop(
+  events: SyncPluginContext["event"],
+  deps: SyncDeps,
+  signal: AbortSignal,
+  options: EventLoopOptions,
+): Promise<void> {
+  try {
+    await runEventLoop(events, deps, signal, options)
+  } catch (err: unknown) {
+    const cause = errnoOrName(err)
+    try {
+      deps.log("event:loop-crash", { error: cause })
+      reportDegraded(
+        deps,
+        "event-stream-dead",
+        `${PLUGIN_ID}: event loop crashed unexpectedly (${cause}); ` +
+          "registry sync for created, renamed and deleted sessions is no longer running; " +
+          "restart the opencode session to resume sync.",
+      )
+    } catch (reportErr: unknown) {
+      lastResortStderr("event loop failure report failed", reportErr)
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Plugin entrypoint.
 // ---------------------------------------------------------------------------
@@ -1363,6 +1508,7 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
   const loopOptions: EventLoopOptions = {
     maxRetries: streamMaxRetries(env),
     retryMs: streamRetryMs(env),
+    healthyMs: streamHealthyMs(env),
   }
   const titleAttempts = new Set<string>()
   const sessionGet = ctx.session.get
@@ -1412,7 +1558,7 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
   }
 
   const controller = new AbortController()
-  void runEventLoop(ctx.event, deps, controller.signal, loopOptions)
+  void superviseEventLoop(ctx.event, deps, controller.signal, loopOptions)
   onDispose(async () => {
     controller.abort()
   })
