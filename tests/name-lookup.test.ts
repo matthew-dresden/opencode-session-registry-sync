@@ -25,6 +25,7 @@ import {
   listLiveEntries,
   lookupByName,
   type LogFn,
+  SyncHealth,
   type SyncDeps,
 } from "../src/index.js"
 
@@ -47,6 +48,8 @@ function makeDeps(): SyncDeps {
     deviceName: "lookup-test-device",
     log,
     heartbeat: 60 * 60 * 1000,
+    health: new SyncHealth(),
+    stderr: () => {},
   }
 }
 

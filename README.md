@@ -37,6 +37,8 @@ Licensed Apache-2.0 (see `LICENSE` and `NOTICE`).
 |---|---|---|
 | `SESSION_REGISTRY_SYNC_STATE_DIR` | Redirects registry, messages, and log to an alternate state dir (used by the tests) | unset: XDG/home layout above |
 | `SESSION_REGISTRY_SYNC_HEARTBEAT_MS` | Minimum gap (ms) between `updatedAt` heartbeats for live-but-unchanged sessions. Must be a plain base-10 integer >= 1 (no sign, decimal, or exponent). An invalid value fails plugin startup with a `ConfigError` naming the variable and the rejected value; unset or blank uses the default | `3600000` (1 hour) |
+| `SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES` | Consecutive failed event-stream attempts tolerated before the stream is declared dead (so the plugin subscribes at most this value plus one times in a row). Must be a plain base-10 integer >= 0; `0` makes the first failure fatal. An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `5` |
+| `SESSION_REGISTRY_SYNC_STREAM_RETRY_MS` | Base backoff (ms) between event-stream resubscribe attempts; failed attempt N waits N times this value. Must be a plain base-10 integer >= 0 (`0` resubscribes immediately). An invalid value fails plugin startup with a `ConfigError`; unset or blank uses the default | `1000` |
 
 ## Install / pin usage
 
@@ -68,13 +70,40 @@ allowlist; `prepublishOnly` gates a registry publish on a clean compile.
 
 - V2 plugin shape: `export default { id: "session-registry-sync", setup }`.
 - Subscribes to `session.created`, `session.renamed`, `session.updated`,
-  `session.deleted` and syncs the registry on each event; per-event registry
-  failures are logged and skipped (the 24h TTL is the backstop).
+  `session.deleted` and syncs the registry on each event. A dropped or
+  cleanly ended event stream is resubscribed with backoff; per-event registry
+  failures never throw into the host and are never silent (see "Failure
+  visibility"): a corrupt or unreadable registry is logged, reported loudly,
+  and never overwritten.
 - Registers the `find_session` tool: resolves another session by name to its
   registry entry (sessionId, directory, summary, device, rename trail).
 - Runs a file-inbox watcher for registry entries this plugin owns (keyed on
   its per-instance `daemonId`), so `ask_session` delivery works for
   auto-registered sessions without touching the git plugin's routing.
+
+## Failure visibility
+
+The plugin never fails silently. Whenever sync is disabled by one of three
+conditions, it reports through three loud channels:
+
+1. One stderr line per transition (not per event):
+   `session-registry-sync: DEGRADED <code>: <detail>`. A condition that clears
+   and later recurs is reported again.
+2. An in-process health snapshot (code, since, detail).
+3. A banner prepended to every `find_session` result (found, ambiguous,
+   missing and failed), one line per active condition followed by a blank
+   line, so agents see it. There is no banner when healthy:
+   `WARNING: session-registry-sync degraded (<code>, since <ISO time>): <detail>`
+
+| Code | Meaning | Operator action |
+|---|---|---|
+| `event-stream-dead` | The event subscription failed (error or clean end) more than `SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES` times in a row; created/renamed/deleted sessions are no longer synced | Restart the opencode session; check the opencode server |
+| `registry-unreadable` | The registry file is corrupt (invalid JSON, wrong root, unknown schema version, `sessions` not an object) or cannot be read (for example a permission error or the path is a directory). The plugin never overwrites it. Clears automatically after the next successful registry read | Inspect or repair the file, or remove it to start from an empty registry |
+| `log-sink-failed` | The diagnostic log (`session-registry-sync.log` in the state dir) cannot be written, so diagnostics are being lost. Clears automatically after the next successful append | Check permissions and free disk space of the state dir |
+
+Details name the component, the failing path, the cause class or errno code
+and a remediation sentence. They never include file content or raw parser
+messages.
 
 ## Pipeline
 
@@ -127,6 +156,7 @@ Security gates:
 |---|---|
 | `src/index.ts` | The plugin (single source file, ported verbatim from the monorepo) |
 | `tests/registry-sync.test.ts` | Registration and rename-trail behavior tests |
+| `tests/loud-failure.test.ts` | Loud-failure tests: corrupt/unreadable registry, event-stream death and recovery, log-sink failure, stream knobs |
 | `tests/name-lookup.test.ts` | `lookupByName` behavior tests (exact, case-insensitive, ambiguous, missing) |
 | `dist/` | tsc build output (gitignored; rebuilt by `npm run compile`) |
 | `scripts/check-license.mjs` | License + NOTICE compliance gate |
