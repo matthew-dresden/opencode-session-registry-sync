@@ -91,7 +91,7 @@ CI jobs (`.github/workflows/ci.yml`, on pull_request):
 | build | `npm run compile` + `npm run check:syntax` |
 | test | `npm test` (node:test via tsx) |
 | license-check | `npm run check:license` |
-| tarball-check | `npm run check:tarball` (after `npm run compile`) |
+| tarball-check | `npm run check:tarball` (after `npm run compile`; member allowlist: only the five allowed files may ship, plus a secret-content scan) |
 | hygiene | `npm run hygiene` (secret + lint-class scan over the tree) |
 | version-immutability | `npm run check:version` (release-bot PRs exempt) |
 
@@ -130,7 +130,7 @@ Security gates:
 | `tests/name-lookup.test.ts` | `lookupByName` behavior tests (exact, case-insensitive, ambiguous, missing) |
 | `dist/` | tsc build output (gitignored; rebuilt by `npm run compile`) |
 | `scripts/check-license.mjs` | License + NOTICE compliance gate |
-| `scripts/check-tarball.mjs` | Tarball allowlist and secret-leak gate |
+| `scripts/check-tarball.mjs` | Tarball member allowlist (`ALLOWED_MEMBERS`; any other member fails) and secret-leak gate |
 | `scripts/security/install-hooks.sh` | Installs `.githooks/` via `core.hooksPath` (prepare wiring) |
 | `ci/` | Release pipeline helpers (version calc, changelog, PR-title and release-commit checks) |
 | `.github/workflows/ci.yml` | PR checks (see table above) |
