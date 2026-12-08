@@ -136,7 +136,8 @@ jobs:
         env:
           FULL_TAG: ${{ steps.calc.outputs.full_tag }}
           PYTHONDONTWRITEBYTECODE: 1
-        run: python3 -m ci.publish_release_branch --tag "${FULL_TAG}" --message "chore(release): ${FULL_TAG}"
+        run: |
+          python3 -m ci.publish_release_branch --tag "${FULL_TAG}" --message "chore(release): ${FULL_TAG}"
 
       - name: Open release PR
         shell: bash

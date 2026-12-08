@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { afterEach, beforeEach, describe, it } from "node:test"
@@ -301,4 +301,53 @@ describe("main-validation release-pr job shape", () => {
     assert.match(step, /--state open/)
     assert.match(step, /--head "release\/\$\{FULL_TAG\}"/)
   })
+})
+
+/**
+ * Inline plain-scalar `run:` values that YAML cannot parse: `: ` starts a
+ * mapping value and ` #` starts a comment. Block scalars (`|`, `>`) and quoted
+ * values are exempt. Returns one description per offending line.
+ */
+function unsafePlainRunScalars(text: string): string[] {
+  const offenders: string[] = []
+  text.split("\n").forEach((line, index) => {
+    if (line.trim().startsWith("#")) return
+    const match = /^\s*(?:- )?run:\s*(.*)$/.exec(line)
+    if (!match) return
+    const value = (match[1] ?? "").trimEnd()
+    if (value === "" || "|>\"'".includes(value[0] ?? "")) return
+    if (value.includes(": ") || value.includes(" #")) offenders.push(`line ${index + 1}: ${value}`)
+  })
+  return offenders
+}
+
+const workflowsDir = join(repoRoot, ".github/workflows")
+const workflowFiles = readdirSync(workflowsDir)
+  .filter((name) => name.endsWith(".yml"))
+  .sort()
+
+describe("workflow YAML safety", () => {
+  it("the guard flags a plain run scalar containing ': ' or ' #' and passes safe forms", () => {
+    const cases: [string, number][] = [
+      ['        run: python3 -m x --message "chore(release): v1"', 1],
+      ["        run: echo hi # trailing comment", 1],
+      ["      - run: echo a: b", 1],
+      ['        run: python3 -m x --tag "${TAG}"', 0],
+      ["        run: |", 0],
+      ["        run: >-", 0],
+      ['        run: "echo a: b"', 0],
+      ["        run: 'echo a: b'", 0],
+      ["        # run: echo a: b", 0],
+    ]
+    for (const [line, expected] of cases) {
+      assert.equal(unsafePlainRunScalars(line).length, expected, line)
+    }
+  })
+
+  for (const name of workflowFiles) {
+    it(`${name}: no inline plain run scalar contains ': ' or ' #'`, () => {
+      const text = readFileSync(join(workflowsDir, name), "utf8")
+      assert.deepEqual(unsafePlainRunScalars(text), [])
+    })
+  }
 })
