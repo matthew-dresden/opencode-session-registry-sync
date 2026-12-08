@@ -6,7 +6,8 @@
  *   1. heartbeatMs rejects every non-integer / below-minimum value with a
  *      ConfigError naming the variable and the rejected value.
  *   2. heartbeatMs accepts valid integers; unset and blank use the default.
- *   3. readIntegerEnv honours caller-supplied default and minimum.
+ *   3. readIntegerEnv honours caller-supplied default and minimum, and an
+ *      optional maximum (above it: ConfigError naming both bounds).
  *   4. The plugin's setup() rejects with ConfigError on an invalid
  *      heartbeat and resolves on a valid one.
  *
@@ -117,6 +118,41 @@ describe("readIntegerEnv", () => {
 
   test("min 0 accepts zero", () => {
     assert.equal(readIntegerEnv({ X_KNOB: "0" }, "X_KNOB", { defaultValue: 5, min: 0 }), 0)
+  })
+
+  describe("optional max", () => {
+    const bounded = { defaultValue: 7, min: 3, max: 10 }
+
+    test("value at the maximum is accepted", () => {
+      assert.equal(readIntegerEnv({ X_KNOB: "10" }, "X_KNOB", bounded), 10)
+    })
+
+    test("value one above the maximum is refused with the typed fields naming both bounds", () => {
+      const err = assertConfigError(() => readIntegerEnv({ X_KNOB: "11" }, "X_KNOB", bounded), "X_KNOB", "11")
+      assert.ok(
+        err.remediation.includes("an integer between 3 and 10"),
+        `remediation must name both bounds: ${err.remediation}`,
+      )
+    })
+
+    test("a below-minimum value is refused with the same two-bound remediation", () => {
+      const err = assertConfigError(() => readIntegerEnv({ X_KNOB: "2" }, "X_KNOB", bounded), "X_KNOB", "2")
+      assert.ok(err.remediation.includes("an integer between 3 and 10"), err.remediation)
+    })
+
+    test("a value beyond the safe-integer range is refused even when it is above the maximum", () => {
+      assertConfigError(() => readIntegerEnv({ X_KNOB: "9007199254740993" }, "X_KNOB", bounded), "X_KNOB", "9007199254740993")
+    })
+
+    test("unset returns the caller default", () => {
+      assert.equal(readIntegerEnv({}, "X_KNOB", bounded), 7)
+    })
+  })
+
+  test("without a maximum a large safe integer is still accepted and the remediation is unchanged", () => {
+    assert.equal(readIntegerEnv({ X_KNOB: "9007199254740991" }, "X_KNOB", options), 9007199254740991)
+    const err = assertConfigError(() => readIntegerEnv({ X_KNOB: "2" }, "X_KNOB", options), "X_KNOB", "2")
+    assert.equal(err.remediation, "Unset X_KNOB to use the default (7) or set it to an integer >= 3.")
   })
 })
 
