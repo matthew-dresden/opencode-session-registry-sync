@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.1] - 2026-12-08
+
+### Fixed
+
+- escape request ids in delivery logs and tighten the inbox doc claims and test gaps (AzDO #3105) (#21)
+
 ## [1.1.0] - 2026-12-08
 
 ### Fixed
