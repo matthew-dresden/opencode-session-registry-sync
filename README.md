@@ -287,14 +287,20 @@ Release flow:
    `package.json`, appends `CHANGELOG.md`, publishes the result to
    `release/vX.Y.Z` with `ci/publish_release_branch.py`, and opens a
    `chore(release): vX.Y.Z` PR. Another push to `main` before that PR is merged
-   recomputes the same version: if `release/vX.Y.Z` already exists on the
-   remote, the new release commit is added on top of it (a fast-forward update,
-   never a force push) and merges in the current `main` when the branch does
-   not already contain it; if the branch already holds the same tree and
-   contains `main`, nothing is pushed. An open PR for `release/vX.Y.Z` into
-   `main` is reused instead of opening a second one; a closed PR does not block
-   opening a new one. A failing `git ls-remote` (anything other than "branch
-   not found") or a rejected push fails the job.
+   recomputes the same version:
+   - If `release/vX.Y.Z` already exists on the remote, the new release commit
+     is added on top of it and also merges in the current `main` when the
+     branch does not already contain it. If the branch already holds the same
+     tree and contains `main`, nothing is pushed.
+   - The update is always a plain push: no force flag, no lease. A rejected
+     push fails the job, as does a `git ls-remote` failure other than "branch
+     not found". If the branch is absent and the release tree equals `main`
+     (nothing to release), the job also fails without pushing.
+   - The `Open release PR` step runs `gh pr list --state open` for
+     `release/vX.Y.Z` into `main`: if any open PR is reported it creates no new
+     one, otherwise it creates one, and a failing `gh pr list` fails the job.
+     This is pinned by a test that executes the step's script with a stub `gh`;
+     the query is limited to open PRs, so a closed PR is not counted.
 2. Merging the release PR triggers `.github/workflows/tag-release.yml`, which
    tags `vX.Y.Z` on the release commit and creates the GitHub Release from the
    changelog section.
@@ -333,7 +339,7 @@ Security gates:
 | `scripts/tarball-policy.mjs` | Tarball policy: member allowlist (`ALLOWED_MEMBERS`; any other member fails) and secret-leak patterns |
 | `scripts/security/install-hooks.sh` | Installs `.githooks/` via `core.hooksPath` (prepare wiring) |
 | `ci/` | Release pipeline helpers (version calc, changelog, PR-title and release-commit checks, fast-forward release-branch publishing) |
-| `tests/release-branch.test.ts` | Release-branch publishing tests (real git against a bare remote with `receive.denyNonFastForwards`) and the release-pr job shape |
+| `tests/release-branch.test.ts` | Release-branch publishing tests (real git against a bare remote with `receive.denyNonFastForwards`, a rejecting `pre-receive` hook, and a recording `git` shim pinning the plain push), annotation escaping, the "Open release PR" step executed with a stub `gh`, the release-pr job shape, and a YAML-safety guard over every workflow's inline `run:` scalars |
 | `.github/workflows/ci.yml` | PR checks (see table above) |
 | `.github/workflows/main-validation.yml` | Push-to-main validation + release PR |
 | `.github/workflows/tag-release.yml` | Tag `v*` on release commits + GitHub Release |

@@ -7,14 +7,16 @@ merges recomputes the same version), so a commit built from scratch on main
 would be rejected as non-fast-forward. This module builds the release commit
 with plumbing instead, so history only ever grows from the existing branch:
 
-    - branch absent on the remote: one commit on top of the base ref;
+    - branch absent on the remote: one commit on top of the base ref (when the
+      staged tree equals the base tree there is nothing to release and the
+      module exits 1 without pushing);
     - branch present: one commit on top of the remote tip, plus the base ref
       as a second parent only when the remote tip does not already contain it;
     - branch present with the same tree and already containing the base:
       nothing to publish, no push.
 
-The push is a plain `git push <remote> <commit>:refs/heads/<branch>`: no
-force and no lease, so a lost race or any rejection is a loud failure.
+The push is always a plain `git push <remote> <commit>:refs/heads/<branch>`:
+no force flag and no lease. A rejected push exits 1.
 
 Preconditions: the working tree holds the release file changes on top of the
 base ref, and git has a committer identity (the workflow configures one).
@@ -31,13 +33,16 @@ Outputs written to --output when given:
 
 One result line is printed to stdout: published=<bool> branch=<name> commit=<sha>.
 
-Exit code 0 on success, 1 on error.
+Exit code 0 on success, 1 on error. The error is written to stderr as one
+`::error::` workflow command whose data is escaped (percent, CR, LF), so
+multi-line git stderr cannot start a second command.
 """
 
 import argparse
 import pathlib
 import subprocess
 import sys
+from typing import NoReturn
 
 # ls-remote --exit-code: 0 = a matching ref exists, 2 = no matching ref.
 # Every other status is a real failure (unreachable remote, bad auth, ...).
@@ -49,6 +54,15 @@ NOT_AN_ANCESTOR = 1
 DEFAULT_REMOTE = "origin"
 DEFAULT_BASE = "origin/main"
 DEFAULT_BRANCH_PREFIX = "release/"
+
+
+class PublishError(Exception):
+    """A precondition of publishing is not met (not a failed git call)."""
+
+
+def escape_annotation_data(text: str) -> str:
+    """Escape text for the data part of a GitHub Actions workflow command."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def git(*args: str) -> str:
@@ -133,6 +147,11 @@ def publish(remote: str, base: str, branch: str, message: str) -> tuple[bool, st
     base_commit = git("rev-parse", "--verify", f"{base}^{{commit}}")
 
     if not remote_branch_exists(remote, branch):
+        if tree_of(base_commit) == tree:
+            raise PublishError(
+                f"no release changes: the working tree equals {base}; update the "
+                "version and changelog files before publishing"
+            )
         parents = [base_commit]
     else:
         tip = fetch_remote_tip(remote, branch)
@@ -149,6 +168,12 @@ def publish(remote: str, base: str, branch: str, message: str) -> tuple[bool, st
     commit = create_commit(tree, parents, message)
     push_commit(remote, commit, branch)
     return True, commit
+
+
+def fail(message: str) -> NoReturn:
+    """Print one escaped ::error:: workflow command to stderr and exit 1."""
+    print(f"::error::{escape_annotation_data(message)}", file=sys.stderr)
+    sys.exit(1)
 
 
 def main() -> None:
@@ -174,12 +199,12 @@ def main() -> None:
     try:
         published, commit = publish(args.remote, args.base, branch, args.message)
     except subprocess.CalledProcessError as error:
-        print(
-            f"::error::{' '.join(error.cmd)} failed with exit code "
-            f"{error.returncode}: {error.stderr.strip()}",
-            file=sys.stderr,
+        fail(
+            f"{' '.join(error.cmd)} failed with exit code "
+            f"{error.returncode}: {error.stderr.strip()}"
         )
-        sys.exit(1)
+    except PublishError as error:
+        fail(str(error))
 
     print(
         f"published={'true' if published else 'false'} branch={branch} commit={commit}"
