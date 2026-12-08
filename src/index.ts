@@ -295,9 +295,19 @@ const DEFAULT_HEARTBEAT_MS = 60 * 60 * 1000
 const DEFAULT_STREAM_MAX_RETRIES = 5
 
 /**
+ * Largest delay (ms) Node's setTimeout honours (2^31 - 1): a longer delay is
+ * coerced to 1 ms, which would turn a huge backoff into a near-immediate
+ * retry. Every scheduled event-stream backoff is kept at or below it by
+ * refusing configuration up front, never by clamping.
+ */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+/**
  * Base backoff (ms) between event-stream resubscribe attempts; attempt N
  * waits N * this value. Override with SESSION_REGISTRY_SYNC_STREAM_RETRY_MS
- * (integer >= 0; an invalid value fails plugin startup with a ConfigError).
+ * (integer between 0 and MAX_TIMER_DELAY_MS, and the longest wait, this value
+ * times SESSION_REGISTRY_SYNC_STREAM_MAX_RETRIES, must not exceed
+ * MAX_TIMER_DELAY_MS; anything else fails plugin startup with a ConfigError).
  */
 const DEFAULT_STREAM_RETRY_MS = 1000
 
@@ -410,20 +420,23 @@ export class ConfigError extends Error {
  * - Otherwise the value, trimmed of surrounding whitespace, must be a plain
  *   base-10 non-negative integer (digits only: no sign, decimal point,
  *   exponent, separators, "NaN"/"Infinity") within the safe-integer range and
- *   >= `min`; anything else throws ConfigError. There is no silent fallback.
+ *   >= `min` (and <= `max` when the caller passes one); anything else throws
+ *   ConfigError. There is no silent fallback and no clamping.
  */
 export function readIntegerEnv(
   env: NodeJS.ProcessEnv,
   name: string,
-  options: { defaultValue: number; min: number },
+  options: { defaultValue: number; min: number; max?: number },
 ): number {
   const raw = env[name]
   if (raw === undefined || raw.trim().length === 0) return options.defaultValue
-  const remediation = `Unset ${name} to use the default (${options.defaultValue}) or set it to an integer >= ${options.min}.`
+  const bound =
+    options.max === undefined ? `an integer >= ${options.min}` : `an integer between ${options.min} and ${options.max}`
+  const remediation = `Unset ${name} to use the default (${options.defaultValue}) or set it to ${bound}.`
   const trimmed = raw.trim()
   if (!/^\d+$/.test(trimmed)) throw new ConfigError(name, raw, remediation)
   const parsed = Number(trimmed)
-  if (!Number.isSafeInteger(parsed) || parsed < options.min) {
+  if (!Number.isSafeInteger(parsed) || parsed < options.min || (options.max !== undefined && parsed > options.max)) {
     throw new ConfigError(name, raw, remediation)
   }
   return parsed
@@ -445,12 +458,40 @@ export function streamMaxRetries(env: NodeJS.ProcessEnv = process.env): number {
   })
 }
 
-/** Event-stream base backoff; an invalid SESSION_REGISTRY_SYNC_STREAM_RETRY_MS throws ConfigError. */
+/**
+ * Event-stream base backoff; a SESSION_REGISTRY_SYNC_STREAM_RETRY_MS that is
+ * invalid or above MAX_TIMER_DELAY_MS throws ConfigError. This checks the
+ * variable alone; streamLoopOptions also checks it against the retry budget.
+ */
 export function streamRetryMs(env: NodeJS.ProcessEnv = process.env): number {
   return readIntegerEnv(env, STREAM_RETRY_MS_VAR, {
     defaultValue: DEFAULT_STREAM_RETRY_MS,
     min: 0,
+    max: MAX_TIMER_DELAY_MS,
   })
+}
+
+/**
+ * Event-loop options from the environment. Besides each knob's own validation
+ * it refuses (ConfigError on SESSION_REGISTRY_SYNC_STREAM_RETRY_MS) any
+ * combination whose longest backoff wait, `retryMs * maxRetries` (failed
+ * attempt N waits `retryMs * N`), exceeds MAX_TIMER_DELAY_MS, so no wait
+ * scheduled by runEventLoop can overflow the timer. A product exactly equal to
+ * MAX_TIMER_DELAY_MS is accepted; `maxRetries` 0 schedules no wait.
+ */
+export function streamLoopOptions(env: NodeJS.ProcessEnv = process.env): Omit<EventLoopOptions, "now"> {
+  const maxRetries = streamMaxRetries(env)
+  const retryMs = streamRetryMs(env)
+  const longestWaitMs = retryMs * maxRetries
+  if (longestWaitMs > MAX_TIMER_DELAY_MS) {
+    throw new ConfigError(
+      STREAM_RETRY_MS_VAR,
+      String(retryMs),
+      `${STREAM_RETRY_MS_VAR} times ${STREAM_MAX_RETRIES_VAR} (${retryMs} * ${maxRetries}) is the longest backoff wait and must not exceed ${MAX_TIMER_DELAY_MS} ms; ` +
+        `lower ${STREAM_RETRY_MS_VAR} or ${STREAM_MAX_RETRIES_VAR}.`,
+    )
+  }
+  return { maxRetries, retryMs, healthyMs: streamHealthyMs(env) }
 }
 
 /** Auto-title attempt budget; an invalid SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS throws ConfigError. */
@@ -2313,7 +2354,11 @@ export function startInbox(
 export interface EventLoopOptions {
   /** Consecutive failed attempts tolerated before the stream is declared dead. */
   maxRetries: number
-  /** Base backoff: failed attempt N waits `retryMs * N` before resubscribing. */
+  /**
+   * Base backoff: failed attempt N waits `retryMs * N` before resubscribing.
+   * Callers must keep `retryMs * maxRetries` at or below MAX_TIMER_DELAY_MS
+   * (streamLoopOptions enforces it): a longer wait would overflow Node's timer.
+   */
   retryMs: number
   /** A stream alive at least this long (ms) before failing resets the failure counter. */
   healthyMs: number
@@ -2324,7 +2369,9 @@ export interface EventLoopOptions {
 /**
  * Subscribe and sync until aborted. A throw from subscribe()/iteration, or a
  * clean end of the stream while not aborted, is a stream failure: it is
- * logged and the stream is resubscribed after `retryMs * attempt`. The
+ * logged and the stream is resubscribed after `retryMs * attempt` (the
+ * caller must keep `retryMs * maxRetries` at or below MAX_TIMER_DELAY_MS, the
+ * largest delay Node's timer honours; this function does not check it). The
  * consecutive-failure counter resets only when the stream that just failed
  * had stayed alive at least `healthyMs` since its subscribe (delivering
  * events does not count, so a stream that delivers one event and dies
@@ -2440,11 +2487,7 @@ async function setup(rawCtx: SyncPluginContext): Promise<() => Promise<void>> {
     log: logger,
     heartbeat: heartbeatMs(env),
   }
-  const loopOptions: EventLoopOptions = {
-    maxRetries: streamMaxRetries(env),
-    retryMs: streamRetryMs(env),
-    healthyMs: streamHealthyMs(env),
-  }
+  const loopOptions = streamLoopOptions(env)
   const inboxOptions = inboxOptionsFromEnv(env)
   const autoTitleBudget = autoTitleMaxAttempts(env)
   const sessionGet = ctx.session.get
