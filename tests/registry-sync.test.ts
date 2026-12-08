@@ -22,6 +22,7 @@ import {
   handleSessionEvent,
   readRegistry,
   type LogFn,
+  SyncHealth,
   type SyncDeps,
 } from "../src/index.js"
 
@@ -46,6 +47,8 @@ function makeDeps(): SyncDeps {
     deviceName: "sync-test-device",
     log,
     heartbeat: 60 * 60 * 1000,
+    health: new SyncHealth(),
+    stderr: () => {},
   }
 }
 

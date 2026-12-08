@@ -25,7 +25,7 @@ jobs:
       should_skip: ${{ steps.check.outputs.should_skip }}
       release_version: ${{ steps.check.outputs.release_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check for release commit
         id: check
@@ -40,9 +40,9 @@ jobs:
     if: needs.skip-check.outputs.should_skip != 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
           cache: npm
@@ -82,12 +82,12 @@ jobs:
     steps:
       - name: Generate GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.GH_APP_ID }}
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
@@ -135,10 +135,9 @@ jobs:
         shell: bash
         env:
           FULL_TAG: ${{ steps.calc.outputs.full_tag }}
+          PYTHONDONTWRITEBYTECODE: 1
         run: |
-          git add -A
-          git commit -m "chore(release): ${FULL_TAG}"
-          git push origin "release/${FULL_TAG}"
+          python3 -m ci.publish_release_branch --tag "${FULL_TAG}" --message "chore(release): ${FULL_TAG}"
 
       - name: Open release PR
         shell: bash
@@ -146,10 +145,16 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           FULL_TAG: ${{ steps.calc.outputs.full_tag }}
           NEXT_VERSION: ${{ steps.calc.outputs.next_version }}
-        run: >-
-          gh pr create
-          --repo '${{ github.repository }}'
-          --base main
-          --head "release/${FULL_TAG}"
-          --title "chore(release): ${FULL_TAG}"
-          --body "Automated release PR. Bumps package.json to ${NEXT_VERSION} and updates the changelog. Merging creates tag ${FULL_TAG} and the GitHub Release."
+        run: |
+          set -euo pipefail
+          open_prs="$(gh pr list --repo '${{ github.repository }}' --base main --head "release/${FULL_TAG}" --state open --json number --jq 'length')"
+          if [ "${open_prs}" != "0" ]; then
+            echo "Open release PR for release/${FULL_TAG} already exists; the branch update above is its update"
+            exit 0
+          fi
+          gh pr create \
+            --repo '${{ github.repository }}' \
+            --base main \
+            --head "release/${FULL_TAG}" \
+            --title "chore(release): ${FULL_TAG}" \
+            --body "Automated release PR. Bumps package.json to ${NEXT_VERSION} and updates the changelog. Merging creates tag ${FULL_TAG} and the GitHub Release."

@@ -1,9 +1,29 @@
 # Changelog
 
-## [1.1.0] - 2026-11-26
+## [1.1.0] - 2026-12-08
+
+### Fixed
+
+- publish the release branch fast-forward and reuse an open release PR (AzDO #3117) (#20)
+- bound the event-stream retry backoff to the Node timer maximum with a typed refusal (AzDO #2939) (#19)
+- retry auto-title within a bounded budget and never register hollow entries (#17)
+- surface inbox listing, invalid request and lost answer failures (#16)
+- surface event stream death, corrupt registry and logger failure loudly (#15)
+- replace the path denylist with a member allowlist (#14)
+- fail plugin startup on invalid heartbeat env instead of defaulting (#13)
+- the lockfile lands and the prepare hook scopes to the F4 pattern (#12)
 
 ### Maintenance
 
+- report actionlint on every PR and add CODEOWNERS and a verdict-gate PR template (#18)
+- the dependabot bump (squash #11)
+- bump actions/create-github-app-token from 2 to 3 (#4)
+- bump actions/checkout from 4 to 7 (#5)
+- bump actions/setup-node from 4 to 7 (#3)
+- quote the dependabot-auto-merge jq expression (the arming blocker fix) (#10)
+- the automerge plane skips dependabot authors (the dependabot-auto-merge plane owns them) (#9)
+- add gated dependabot auto-merge (squash, --auto only) (#8)
+- add dependabot config for npm and github-actions ecosystems
 - add automerge workflow (mirrored from opencode-cross-session-messaging estate template)
 
 ## [1.0.1] - 2026-11-23
