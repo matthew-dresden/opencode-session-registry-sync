@@ -19,6 +19,7 @@ import { describe, mock, test } from "node:test"
 
 import plugin, {
   ConfigError,
+  MAX_TIMER_DELAY_MS,
   RegistryCorruptError,
   RegistryReadError,
   SyncHealth,
@@ -35,6 +36,7 @@ import plugin, {
   runEventLoop,
   startInbox,
   streamHealthyMs,
+  streamLoopOptions,
   streamMaxRetries,
   streamRetryMs,
   superviseEventLoop,
@@ -68,6 +70,8 @@ const HEALTHY_MS_VAR = "SESSION_REGISTRY_SYNC_STREAM_HEALTHY_MS"
 const INVALID_LOG_MAX_VAR = "SESSION_REGISTRY_SYNC_INBOX_INVALID_LOG_MAX"
 const MAX_REQUEST_BYTES_VAR = "SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES"
 const HEALTHY_MS_DEFAULT = 60_000
+/** Node's setTimeout ceiling (2^31 - 1 ms); an independent pin of the plugin's exported constant. */
+const TIMER_MAX_MS = 2147483647
 /** Backoff far beyond any test run: it can only end through abort, never by elapsing. */
 const NEVER_ELAPSING_RETRY_MS = 60 * 60 * 1000
 let stateDir = ""
@@ -764,6 +768,170 @@ describe("stream and inbox knobs", () => {
       maxRequestBytes: 512,
     })
     assert.deepEqual(inboxOptionsFromEnv({}), { invalidLogMax: 20, maxRequestBytes: 1024 * 1024 })
+  })
+
+  test("MAX_TIMER_DELAY_MS is the Node timer maximum", () => {
+    assert.equal(MAX_TIMER_DELAY_MS, TIMER_MAX_MS)
+  })
+
+  const RETRY_MS_BOUNDARY: ReadonlyArray<{ value: string; accepted: number | undefined }> = [
+    { value: "0", accepted: 0 },
+    { value: "1000", accepted: 1000 },
+    { value: "2147483647", accepted: TIMER_MAX_MS },
+    { value: "2147483648", accepted: undefined },
+    { value: "9007199254740991", accepted: undefined },
+    { value: "99999999999999999999", accepted: undefined },
+  ]
+
+  for (const { value, accepted } of RETRY_MS_BOUNDARY) {
+    test(`streamRetryMs ${accepted === undefined ? "refuses" : "accepts"} ${RETRY_MS_VAR}=${value} on its own`, () => {
+      if (accepted !== undefined) {
+        assert.equal(streamRetryMs({ [RETRY_MS_VAR]: value }), accepted)
+        return
+      }
+      assert.throws(
+        () => streamRetryMs({ [RETRY_MS_VAR]: value }),
+        (err: unknown) => {
+          assert.ok(err instanceof ConfigError, `expected ConfigError, got ${String(err)}`)
+          assert.equal(err.variable, RETRY_MS_VAR)
+          assert.equal(err.value, value)
+          return true
+        },
+      )
+    })
+  }
+
+  test("the retry-ms refusal remediation names both bounds", () => {
+    assert.throws(
+      () => streamRetryMs({ [RETRY_MS_VAR]: "2147483648" }),
+      (err: unknown) => {
+        assert.ok(err instanceof ConfigError)
+        assert.ok(err.remediation.includes("an integer between 0 and 2147483647"), err.remediation)
+        return true
+      },
+    )
+  })
+
+  test("streamLoopOptions defaults are 5 retries, 1000 ms backoff and a 60000 ms health window", () => {
+    assert.deepEqual(streamLoopOptions({}), { maxRetries: 5, retryMs: 1000, healthyMs: HEALTHY_MS_DEFAULT })
+  })
+
+  test("streamLoopOptions maps every knob", () => {
+    assert.deepEqual(
+      streamLoopOptions({ [MAX_RETRIES_VAR]: "2", [RETRY_MS_VAR]: "30", [HEALTHY_MS_VAR]: "400" }),
+      { maxRetries: 2, retryMs: 30, healthyMs: 400 },
+    )
+  })
+
+  // The longest scheduled wait is retryMs * maxRetries; it must not exceed the timer maximum.
+  const PRODUCT_BOUNDARY: ReadonlyArray<{ retryMs: string; maxRetries: string; accepted: boolean }> = [
+    { retryMs: "2147483647", maxRetries: "1", accepted: true },
+    { retryMs: "1073741823", maxRetries: "2", accepted: true },
+    { retryMs: "1073741824", maxRetries: "2", accepted: false },
+    { retryMs: "2147483647", maxRetries: "2", accepted: false },
+    { retryMs: "1", maxRetries: "2147483648", accepted: false },
+    { retryMs: "1", maxRetries: "2147483647", accepted: true },
+    { retryMs: "2147483647", maxRetries: "0", accepted: true },
+    { retryMs: "0", maxRetries: "9007199254740991", accepted: true },
+    { retryMs: "1000", maxRetries: "5", accepted: true },
+  ]
+
+  for (const { retryMs, maxRetries, accepted } of PRODUCT_BOUNDARY) {
+    test(`streamLoopOptions ${accepted ? "accepts" : "refuses"} retryMs=${retryMs} with maxRetries=${maxRetries}`, () => {
+      const env = { [RETRY_MS_VAR]: retryMs, [MAX_RETRIES_VAR]: maxRetries }
+      if (accepted) {
+        const options = streamLoopOptions(env)
+        assert.equal(options.retryMs, Number(retryMs))
+        assert.equal(options.maxRetries, Number(maxRetries))
+        return
+      }
+      assert.throws(
+        () => streamLoopOptions(env),
+        (err: unknown) => {
+          assert.ok(err instanceof ConfigError, `expected ConfigError, got ${String(err)}`)
+          assert.equal(err.variable, RETRY_MS_VAR)
+          assert.equal(err.value, retryMs)
+          return true
+        },
+      )
+    })
+  }
+
+  test("the product refusal names the retry knob, the max-retries knob and the timer limit", () => {
+    assert.throws(
+      () => streamLoopOptions({ [RETRY_MS_VAR]: "1073741824", [MAX_RETRIES_VAR]: "2" }),
+      (err: unknown) => {
+        assert.ok(err instanceof ConfigError)
+        assert.equal(err.variable, RETRY_MS_VAR)
+        assert.ok(err.message.includes(RETRY_MS_VAR), err.message)
+        assert.ok(err.message.includes(MAX_RETRIES_VAR), err.message)
+        assert.ok(err.message.includes("2147483647"), err.message)
+        return true
+      },
+    )
+  })
+
+  test("streamLoopOptions surfaces the out-of-range retry value and the other knobs' errors", () => {
+    assert.throws(
+      () => streamLoopOptions({ [RETRY_MS_VAR]: "2147483648" }),
+      (err: unknown) => err instanceof ConfigError && err.variable === RETRY_MS_VAR,
+    )
+    assert.throws(
+      () => streamLoopOptions({ [MAX_RETRIES_VAR]: "abc" }),
+      (err: unknown) => err instanceof ConfigError && err.variable === MAX_RETRIES_VAR,
+    )
+    assert.throws(
+      () => streamLoopOptions({ [HEALTHY_MS_VAR]: "0" }),
+      (err: unknown) => err instanceof ConfigError && err.variable === HEALTHY_MS_VAR,
+    )
+  })
+
+  const SETUP_REFUSALS: ReadonlyArray<{ title: string; env: Record<string, string> }> = [
+    { title: "an out-of-range retry value", env: { [RETRY_MS_VAR]: "2147483648" } },
+    {
+      title: "an in-range retry value whose product with max-retries overflows",
+      env: { [RETRY_MS_VAR]: "1073741824", [MAX_RETRIES_VAR]: "2" },
+    },
+  ]
+
+  for (const { title, env } of SETUP_REFUSALS) {
+    test(`setup rejects ${title} with ConfigError on the retry knob before subscribing`, async () => {
+      Object.assign(process.env, env)
+      let subscribes = 0
+      const ctx: SyncPluginContext = {
+        ...parkedCtx(),
+        event: {
+          subscribe() {
+            subscribes += 1
+            throw new Error("subscribe must not be reached")
+          },
+        },
+      }
+      await assert.rejects(plugin.setup(ctx), (err: unknown) => {
+        assert.ok(err instanceof ConfigError, `expected ConfigError, got ${String(err)}`)
+        assert.equal(err.variable, RETRY_MS_VAR)
+        assert.equal(err.value, env[RETRY_MS_VAR])
+        return true
+      })
+      assert.equal(subscribes, 0, "setup must fail before subscribing")
+    })
+  }
+
+  test("the accepted maximum never schedules an overflowing wait and abort still ends it", async () => {
+    const options = streamLoopOptions({ [RETRY_MS_VAR]: "2147483647", [MAX_RETRIES_VAR]: "1" })
+    assert.ok(options.retryMs * options.maxRetries <= TIMER_MAX_MS)
+    const controller = new AbortController()
+    const { deps, logs } = makeHarness((record) => {
+      if (record.event === "event:stream-fail") controller.abort()
+    })
+    const fake = fakeEvents([throwOnSubscribe])
+    await awaitReady(runEventLoop(fake.events, deps, controller.signal, options), "abort ends the longest accepted wait")
+
+    assert.equal(fake.calls(), 1, "no resubscribe after the abort")
+    const fails = logs.filter((l) => l.event === "event:stream-fail")
+    assert.equal(fails.length, 1)
+    assert.equal(fails[0]?.fields.retryInMs, TIMER_MAX_MS)
+    assert.equal(logs.filter((l) => l.event === "event:stream-dead").length, 0)
   })
 
   for (const { variable, bad, good } of KNOBS) {
