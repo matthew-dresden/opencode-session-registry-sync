@@ -8,27 +8,35 @@
  *   signature (the lstat's size + mtime), log-only (no stderr, no condition,
  *   no response file), never re-read while unchanged, never any file content
  *   in the output. A file is 'unreadable' when lstat, open, fstat, read or
- *   close fails with an error other than ENOENT; it is retried every tick and
- *   logged once per consecutive errno code per file (a change of code is
- *   logged again).
+ *   close fails with an error other than ENOENT (each of the five sources is
+ *   exercised with EIO or EACCES/EMFILE); it is retried every tick and logged
+ *   once per consecutive errno code per file (a change of code is logged
+ *   again). ENOENT from any of the five sources drops the entry. A rewrite
+ *   that changes size or mtime is judged again, including one that lands
+ *   while the file is being read.
  * - every logged invalid-request line (including unreadable files) counts
  *   toward a per-streak cap (a cap, one suppressed line, one streak-end
  *   summary). Entries whose id is being asked, abandoned, waiting for a write
  *   retry or already answered (`<id>.res.json` listed) are neither lstat'ed,
  *   opened nor judged, even when their request file is invalid (one test per
  *   state). Entries the lstat identifies as non-regular (FIFO, symlink,
- *   directory) or oversize are never opened; any other entry is opened
+ *   directory; the open spy asserts zero opens of each) or oversize are never
+ *   opened; any other entry is opened
  *   (O_NONBLOCK, O_NOFOLLOW), re-checked with fstat, and read for at most
  *   min(fstat size, cap) + 1 bytes, so content read beyond the cap is 'too
  *   large' while growth after the fstat of a file below the cap is judged as
  *   read; a non-regular entry swapped in after the lstat is rejected by the
- *   fstat check, and a symlink swapped in fails the open with ELOOP and is
- *   logged 'unreadable'. Overlapping ticks are skipped.
+ *   fstat check, and a symlink swapped in fails the open (ELOOP, or EMLINK on
+ *   platforms that report it so) and is logged 'unreadable'. Overlapping
+ *   ticks are skipped.
  * - answer write failure -> `inbox:response-write-fail` once per failed answer
  *   (request id); the DEGRADED stderr line and the
  *   `inbox-response-write-failed` condition are once per transition. The answer
  *   is retried each tick until it lands or the request timeout elapses
- *   (`inbox:response-dropped`), and the target session is never asked twice.
+ *   (`inbox:response-dropped`). The target session is not asked a second time
+ *   for the same request id while its answer is pending or after a drop,
+ *   until the request file is removed (a re-created request file is a new
+ *   request and is asked again).
  *
  * Isolation: a fresh temp state dir per test, injected stderr, deterministic
  * ticks (startInbox returns its tick), bounded readiness waits, an injected
@@ -91,7 +99,8 @@ const messagesDir = (): string => join(stateDir, "messages")
 const reqPath = (id: string): string => join(messagesDir(), `${id}.req.json`)
 const resPath = (id: string): string => join(messagesDir(), `${id}.res.json`)
 
-function writeRegistry(): void {
+/** Registry with the owned and foreign sessions plus any `extraOwned` ids stamped with this watcher's daemon id. */
+function writeRegistry(...extraOwned: string[]): void {
   const entry = (sessionId: string, daemonId: string): Record<string, unknown> => ({
     sessionId,
     name: sessionId,
@@ -109,6 +118,7 @@ function writeRegistry(): void {
       sessions: {
         [OWNED_SESSION]: entry(OWNED_SESSION, OWN_DAEMON),
         [FOREIGN_SESSION]: entry(FOREIGN_SESSION, "some-other-daemon"),
+        ...Object.fromEntries(extraOwned.map((id) => [id, entry(id, OWN_DAEMON)])),
       },
     }),
   )
@@ -296,6 +306,56 @@ function spyRequestReads(): (id: string) => number {
   return (id) => opened.filter((p) => p === reqPath(id)).length
 }
 
+type RequestFileSource = "lstat" | "open" | "fstat" | "read" | "close"
+
+/**
+ * Make one source of the lstat -> open -> fstat -> read -> close sequence fail for `target` with the errno
+ * currently in `failure.code` (undefined = pass through). The real call still happens for the handle
+ * sources, so no descriptor leaks. `hits()` counts the injected failures.
+ */
+function failRequestSource(
+  source: RequestFileSource,
+  target: string,
+  failure: { code: string | undefined },
+): { hits: () => number } {
+  let hits = 0
+  const failing = (): Error => {
+    hits += 1
+    return Object.assign(new Error(`simulated ${source} failure`), { code: failure.code })
+  }
+  const active = (path: unknown): boolean => String(path) === target && failure.code !== undefined
+  const originalLstat = fsPromises.lstat.bind(fsPromises)
+  mock.method(fsPromises, "lstat", async (path: string, ...rest: unknown[]) => {
+    if (source === "lstat" && active(path)) throw failing()
+    return originalLstat(path, ...(rest as []))
+  })
+  const originalOpen = fsPromises.open.bind(fsPromises)
+  mock.method(fsPromises, "open", async (path: string, ...rest: unknown[]) => {
+    if (source === "open" && active(path)) throw failing()
+    const handle = await originalOpen(path, ...(rest as []))
+    if (String(path) !== target) return handle
+    const realStat = handle.stat.bind(handle)
+    const realRead = handle.read.bind(handle) as (...args: unknown[]) => Promise<unknown>
+    const realClose = handle.close.bind(handle)
+    Object.assign(handle, {
+      stat: async () => {
+        if (source === "fstat" && failure.code !== undefined) throw failing()
+        return realStat()
+      },
+      read: async (...args: unknown[]) => {
+        if (source === "read" && failure.code !== undefined) throw failing()
+        return realRead(...args)
+      },
+      close: async () => {
+        await realClose()
+        if (source === "close" && failure.code !== undefined) throw failing()
+      },
+    })
+    return handle
+  })
+  return { hits: () => hits }
+}
+
 describe("invalid request files are logged once per signature, not re-read while unchanged, never content-leaking", () => {
   test("every invalid shape: one request-invalid log per file with the right cause class, log-only", async () => {
     writeRegistry()
@@ -328,7 +388,7 @@ describe("invalid request files are logged once per signature, not re-read while
     )
   })
 
-  test("a rewritten file is re-judged: a completed valid request owned by this daemon is processed normally", async () => {
+  test("a rewrite that changes size or mtime is re-judged: a completed valid request owned by this daemon is processed normally", async () => {
     writeRegistry()
     mkdirSync(messagesDir(), { recursive: true })
     writeFileSync(reqPath("torn"), `{"toSessionId":"${OWNED_SESSION}","question":"half`)
@@ -453,6 +513,100 @@ describe("invalid request files are logged once per signature, not re-read while
     await w.tick()
     assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "its entry was dropped: the file is judged afresh")
   })
+
+  for (const source of ["lstat", "fstat", "read", "close"] as const) {
+    test(`a ${source} failure with EIO makes a request file unreadable: retried every tick, logged once, log-only, delivered once the failure is gone`, async () => {
+      writeRegistry()
+      writeRequest("flaky", OWNED_SESSION)
+      const failure: { code: string | undefined } = { code: "EIO" }
+      const injected = failRequestSource(source, reqPath("flaky"), failure)
+      const answerer = answeringCtx()
+      const w = startWatcher(answerer.ctx)
+      await ticks(w, MANY_TICKS)
+
+      const records = w.logsNamed("inbox:request-invalid")
+      assert.equal(records.length, 1, "one log line across all ticks")
+      assert.equal(records[0]?.fields.file, "flaky.req.json")
+      assert.equal(records[0]?.fields.causeClass, "unreadable")
+      assert.equal(records[0]?.fields.code, "EIO")
+      assert.equal(injected.hits(), MANY_TICKS, "no signature is stored: the file is retried on every tick")
+      assert.deepEqual(answerer.prompts, [], "an unreadable request is not delivered")
+      assert.deepEqual(w.stderr, [], "log-only: no stderr line")
+      assert.deepEqual(w.health.snapshot(), [], "log-only: no health condition")
+
+      failure.code = undefined
+      await w.tick()
+      await w.waitFor("inbox:response-written")
+      assert.deepEqual(answerer.prompts, [QUESTION_TEXT])
+      assert.equal(w.logsNamed("inbox:request-invalid-streak-end").length, 1, "a file that became readable ends the streak")
+    })
+  }
+
+  for (const source of ["open", "fstat", "read", "close"] as const) {
+    test(`ENOENT from the ${source} of a tracked invalid file drops its entry without logging it as invalid: the streak ends and the file is judged afresh`, async () => {
+      mkdirSync(messagesDir(), { recursive: true })
+      writeFileSync(reqPath("gone"), "{ torn")
+      utimesSync(reqPath("gone"), FIXED_MTIME_SECONDS, FIXED_MTIME_SECONDS)
+      const failure: { code: string | undefined } = { code: undefined }
+      const injected = failRequestSource(source, reqPath("gone"), failure)
+      const w = startWatcher(parkedCtx())
+      await ticks(w, 2)
+      assert.equal(w.logsNamed("inbox:request-invalid").length, 1)
+      assert.equal(w.logsNamed("inbox:request-invalid-streak-end").length, 0, "the streak is open while the file is tracked")
+
+      failure.code = "ENOENT"
+      bumpMtime("gone", 10)
+      await w.tick()
+      assert.equal(injected.hits(), 1, "the injected failure was reached")
+      assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "ENOENT adds no request-invalid line")
+      assert.equal(w.logs.filter((l) => l.fields.causeClass === "unreadable").length, 0, "ENOENT is not an unreadable file")
+      const ends = w.logsNamed("inbox:request-invalid-streak-end")
+      assert.equal(ends.length, 1, "dropping the last tracked invalid file ends the streak")
+      assert.equal(ends[0]?.fields.logged, 1)
+
+      failure.code = undefined
+      await w.tick()
+      assert.equal(w.logsNamed("inbox:request-invalid").length, 2, "its entry was dropped: the file is judged afresh")
+    })
+  }
+
+  test("a rewrite that lands while the file is being read is judged on the next tick: the stat taken before the read keeps the stale judgement from hiding it", async () => {
+    writeRegistry()
+    mkdirSync(messagesDir(), { recursive: true })
+    const target = reqPath("racing")
+    const half = `{"toSessionId":"${OWNED_SESSION}","question":"half`
+    writeFileSync(target, half)
+    const original = fsPromises.open.bind(fsPromises)
+    let rewritten = false
+    mock.method(fsPromises, "open", async (path: string, ...rest: unknown[]) => {
+      const handle = await original(path, ...(rest as []))
+      if (String(path) !== target) return handle
+      const realRead = handle.read.bind(handle) as (...args: unknown[]) => Promise<{ bytesRead: number }>
+      Object.assign(handle, {
+        read: async (...args: unknown[]) => {
+          const result = await realRead(...args)
+          if (result.bytesRead === 0 && !rewritten) {
+            // The writer finishes the file after the lstat and after the content was read.
+            rewritten = true
+            writeRequest("racing", OWNED_SESSION)
+          }
+          return result
+        },
+      })
+      return handle
+    })
+    const answerer = answeringCtx()
+    const w = startWatcher(answerer.ctx)
+    await w.tick()
+    assert.equal(rewritten, true, "the rewrite happened during the first read")
+    assert.equal(causeOf(w, "racing.req.json"), "invalid JSON", "the content read was the unfinished one")
+    assert.deepEqual(answerer.prompts, [])
+
+    await w.tick()
+    await w.waitFor("inbox:response-written")
+    assert.deepEqual(answerer.prompts, [QUESTION_TEXT], "the completed file was judged on the next tick and delivered")
+    assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "the valid rewrite is not logged invalid")
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -553,10 +707,12 @@ describe("only small regular files are accepted as requests", () => {
     mkdirSync(messagesDir(), { recursive: true })
     const made = spawnSync("mkfifo", [reqPath("fifo")])
     assert.equal(made.status, 0, "mkfifo must succeed")
+    const opensOf = spyRequestReads()
     const w = startWatcher(parkedCtx())
     await awaitReady(ticks(w, 3), "ticks to return despite a FIFO request file")
     assert.equal(causeOf(w, "fifo.req.json"), "not a regular file")
     assert.equal(w.logsNamed("inbox:request-invalid").length, 1, "logged once")
+    assert.equal(opensOf("fifo"), 0, "the FIFO is never opened")
   })
 
   test("an entry the lstat sees as a symlink (even to a valid request) or a directory is 'not a regular file' and never opened", async () => {
@@ -635,7 +791,7 @@ describe("only small regular files are accepted as requests", () => {
     })
   }
 
-  test("growth after the fstat of a file below the cap is not 'too large': at most fstat size + 1 bytes are read and judged as read (a truncated prefix is 'invalid JSON')", async () => {
+  test("growth after the fstat of a file below the cap is not 'too large': at most fstat size + 1 bytes are read and judged as read (a prefix that cuts the object short is 'invalid JSON')", async () => {
     const cap = 64
     const claimedSize = 8
     mkdirSync(messagesDir(), { recursive: true })
@@ -676,6 +832,9 @@ describe("only small regular files are accepted as requests", () => {
 // readBounded race-window defences: the lstat is made to lie, as if the entry
 // had been swapped after the lstat but before the open.
 // ---------------------------------------------------------------------------
+
+/** The errnos open(2) with O_NOFOLLOW reports for a symlink: ELOOP (POSIX; Linux, macOS), EMLINK (FreeBSD). */
+const SYMLINK_NOFOLLOW_ERRNOS: readonly string[] = ["ELOOP", "EMLINK"]
 
 /** Make lstat report a regular file for `target` while the real entry is something else. */
 function lstatClaimsRegularFile(target: string): void {
@@ -721,14 +880,17 @@ describe("an entry swapped after the lstat is still never blocked on, followed, 
     const answerer = answeringCtx()
     const w = startWatcher(answerer.ctx)
     await awaitReady(ticks(w, 3), "ticks to return")
-    // open(2) with O_NOFOLLOW on a symlink fails with ELOOP, which is reported as 'unreadable'.
+    // open(2) with O_NOFOLLOW on a symlink fails (the errno is platform-specific), which is reported as 'unreadable'.
     assert.deepEqual(answerer.prompts, [], "the symlink target must not be delivered")
     assert.equal(existsSync(resPath("swapped_link")), false)
     const records = w.logsNamed("inbox:request-invalid")
     assert.equal(records.length, 1, "logged once as invalid")
     assert.equal(records[0]?.fields.file, "swapped_link.req.json")
     assert.equal(records[0]?.fields.causeClass, "unreadable")
-    assert.equal(records[0]?.fields.code, "ELOOP")
+    assert.ok(
+      SYMLINK_NOFOLLOW_ERRNOS.includes(String(records[0]?.fields.code)),
+      `open(O_NOFOLLOW) on a symlink fails with one of ${SYMLINK_NOFOLLOW_ERRNOS.join(", ")}, saw ${String(records[0]?.fields.code)}`,
+    )
   })
 })
 
@@ -745,9 +907,12 @@ describe("overlapping ticks are skipped, not queued", () => {
     })
     const w = startWatcher(parkedCtx())
     const first = w.tick()
-    await awaitReady(w.tick(), "the overlapping tick to return immediately")
-    assert.equal(listings, 1, "the overlapping tick did not list the dir")
-    gate.resolve()
+    try {
+      await awaitReady(w.tick(), "the overlapping tick to return immediately")
+      assert.equal(listings, 1, "the overlapping tick did not list the dir")
+    } finally {
+      gate.resolve()
+    }
     await awaitReady(first, "the first tick to finish")
     await w.tick()
     assert.equal(listings, 2, "ticks run again once the previous one has finished")
@@ -793,7 +958,7 @@ describe("a failed answer write is retried, loud, and does not re-ask the target
     assert.deepEqual(w.stderr, [])
     assert.deepEqual(w.health.snapshot(), [])
     await ticks(w, 3)
-    assert.equal(answerer.prompts.length, 1, "an answered request is never re-asked")
+    assert.equal(answerer.prompts.length, 1, "an answered request is not re-asked while its response file is listed")
   })
 
   test("a request for another daemon's session is ignored", async () => {
@@ -1011,6 +1176,51 @@ describe("request names cannot forge log fields or stderr lines", () => {
   })
 })
 
+/** Characters of a host-supplied id kept in a delivery log line before escaping (the same cap as the title field). */
+const LOG_FIELD_MAX_CHARS = 200
+
+describe("delivery log lines cannot be forged through request ids or the target session id", () => {
+  test("inbox:processing, inbox:responded and inbox:process-error escape the request id; inbox:processing caps then escapes the target session id", async () => {
+    const hostileTarget = `tgt\u0007${"y".repeat(LOG_FIELD_MAX_CHARS + 100)}`
+    writeRegistry(hostileTarget)
+    const okId = "ctl\u0001ok"
+    const errId = "ctl\u0002err"
+    const failingQuestion = "make the target fail"
+    writeRequest(okId, hostileTarget)
+    writeRequest(errId, hostileTarget, failingQuestion)
+    const answerer = answeringCtx()
+    const ctx: SyncPluginContext = {
+      ...answerer.ctx,
+      session: {
+        ...answerer.ctx.session,
+        prompt: async (input) => {
+          if (input.text === failingQuestion) throw new Error("target session is gone")
+          return answerer.ctx.session.prompt(input)
+        },
+      },
+    }
+    const w = startWatcher(ctx)
+    await w.tick()
+    await w.waitFor("inbox:response-written", 2)
+
+    const expectedTarget = `tgt\\u0007${"y".repeat(LOG_FIELD_MAX_CHARS - "tgt\u0007".length)}`
+    const processing = w.logsNamed("inbox:processing")
+    assert.deepEqual(
+      processing.map((l) => l.fields.requestId).sort(),
+      ["ctl\\u0001ok", "ctl\\u0002err"],
+      "the request id is escaped in inbox:processing",
+    )
+    for (const record of processing) assert.equal(record.fields.toSessionId, expectedTarget, "capped, then escaped")
+    assert.equal(w.logsNamed("inbox:responded")[0]?.fields.requestId, "ctl\\u0001ok")
+    assert.equal(w.logsNamed("inbox:process-error")[0]?.fields.requestId, "ctl\\u0002err")
+    for (const event of ["inbox:processing", "inbox:responded", "inbox:process-error"]) {
+      for (const record of w.logsNamed(event)) {
+        assert.ok(!CONTROL_CHARS.test(JSON.stringify(Object.values(record.fields))), `${event} carries a raw control character`)
+      }
+    }
+  })
+})
+
 describe("answer failure details", () => {
   test("the drop reports the last failure code, not the first", async () => {
     writeRegistry()
@@ -1069,9 +1279,12 @@ describe("answer failure details", () => {
       },
     }
     const w = startWatcher(ctx)
-    await ticks(w, 4)
-    assert.equal(answerer.prompts.length, 1, "no re-ask while the reply is awaited")
-    gate.resolve()
+    try {
+      await ticks(w, 4)
+      assert.equal(answerer.prompts.length, 1, "no re-ask while the reply is awaited")
+    } finally {
+      gate.resolve()
+    }
     await w.waitFor("inbox:response-written")
     assert.equal(readResponse("req_slow").reply, REPLY_TEXT)
   })
@@ -1315,6 +1528,84 @@ describe("setup wires the inbox interval and its knobs", () => {
       intervals.restore()
     }
   })
+})
+
+describe("an interval-driven tick never leaves an unhandled rejection", () => {
+  interface TickFailure {
+    name: string
+    arrange: () => { calls: () => number }
+    logName: string
+    condition: string
+  }
+  const FAILURES: readonly TickFailure[] = [
+    {
+      name: "the messages dir listing throws an unexpected non-errno error",
+      arrange: () => {
+        let calls = 0
+        mock.method(fsPromises, "readdir", async (path: string) => {
+          if (String(path) === messagesDir()) {
+            calls += 1
+            throw new TypeError("unexpected listing failure")
+          }
+          return []
+        })
+        return { calls: () => calls }
+      },
+      logName: "inbox:readdir-fail",
+      condition: "inbox-unreadable",
+    },
+    {
+      name: "the registry read throws an unexpected non-errno error",
+      arrange: () => {
+        writeRegistry()
+        writeRequest("req_x", OWNED_SESSION)
+        let calls = 0
+        const original = fsPromises.readFile.bind(fsPromises)
+        mock.method(fsPromises, "readFile", async (path: string, ...rest: unknown[]) => {
+          if (String(path) === join(stateDir, "agents-registry.json")) {
+            calls += 1
+            throw new TypeError("unexpected registry failure")
+          }
+          return original(path, ...(rest as []))
+        })
+        return { calls: () => calls }
+      },
+      logName: "inbox:registry-read-fail",
+      condition: "registry-unreadable",
+    },
+  ]
+
+  for (const failure of FAILURES) {
+    test(`${failure.name}: the interval handler leaves no unhandled rejection and the failure is logged once per streak and reported loudly`, async () => {
+      const intervals = recordIntervals()
+      const unhandled: unknown[] = []
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason)
+      }
+      process.on("unhandledRejection", onUnhandled)
+      try {
+        const injected = failure.arrange()
+        const w = startWatcher(parkedCtx())
+        const fire = intervals.timers[0]?.fn
+        assert.ok(fire, "startInbox registered its poll timer")
+        const firings = 3
+        for (let i = 1; i <= firings; i += 1) {
+          fire()
+          await pollUntil(injected.calls, (n) => n >= i, `interval firing ${i} to reach the failing call`)
+          // One macrotask turn drains the tick's remaining microtask continuations.
+          await new Promise<void>((resolve) => setImmediate(resolve))
+        }
+        assert.equal(injected.calls(), firings, "every firing ran a tick")
+        assert.equal(w.logsNamed(failure.logName).length, 1, "one log line for the whole failure streak")
+        assert.deepEqual(codes(w.health), [failure.condition], "reported through the health channel")
+        assert.equal(w.stderr.length, 1, "one DEGRADED stderr line for the transition")
+        assert.deepEqual(unhandled, [], "no unhandled rejection from the interval handler")
+      } finally {
+        process.off("unhandledRejection", onUnhandled)
+        intervals.restore()
+      }
+    })
+  }
 })
 
 describe("reply poll interval", () => {
@@ -1564,14 +1855,17 @@ describe("entries whose id is in flight, pending, abandoned or answered are skip
       },
     }
     const w = startWatcher(ctx)
-    await w.tick()
-    await w.waitFor("inbox:processing")
-    writeFileSync(reqPath("req_ask"), "{ torn")
-    const touchesOf = spyRequestTouches()
-    await ticks(w, MANY_TICKS)
-    assertSkippedUntouched(w, touchesOf, "req_ask")
-    assert.equal(answerer.prompts.length, 1, "asked once")
-    gate.resolve()
+    try {
+      await w.tick()
+      await w.waitFor("inbox:processing")
+      writeFileSync(reqPath("req_ask"), "{ torn")
+      const touchesOf = spyRequestTouches()
+      await ticks(w, MANY_TICKS)
+      assertSkippedUntouched(w, touchesOf, "req_ask")
+      assert.equal(answerer.prompts.length, 1, "asked once")
+    } finally {
+      gate.resolve()
+    }
     await w.waitFor("inbox:response-written")
     assert.equal(readResponse("req_ask").reply, REPLY_TEXT)
   })

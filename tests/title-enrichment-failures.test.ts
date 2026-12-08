@@ -1,10 +1,11 @@
 /**
  * Auto-title and session-enrichment failure tests.
  *
- * - A failed host lookup (describe) fails the event with SessionDescribeError
+ * - A failed host lookup (describe), or a spent lookup budget (the host is then
+ *   not asked), fails the event with SessionDescribeError
  *   (`sync:fail`, `session-describe-failed` through the loud channels) only
- *   when the lookup fails for a NEW session (no registry entry) whose event
- *   lacks directory or projectId. The guard covers a lookup failure only: a
+ *   for a NEW session (no registry entry) whose event lacks directory or
+ *   projectId. The guard covers a lookup failure only: a
  *   lookup that succeeds with empty fields, and a title-bearing
  *   session.created event (not enriched), can still register an entry without
  *   directory or projectId (pinned in "hollow-registration guard scope"). In
@@ -59,9 +60,12 @@
  * - Auto-title is a bounded per-session budget
  *   (SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS): attempts are made on
  *   session.created AND session.updated/renamed events while the session has
- *   no name, except that no attempt is made when the event or the live lookup
- *   supplies a title, or when a new session's lookup failed and its
- *   registration was skipped (pinned: "a complete titled event never calls
+ *   no name, on a host whose session surface has both session.get and
+ *   session.update (any other host logs one `autotitle:unavailable` line and
+ *   makes no attempt: pinned in "a host with only session.get" and its
+ *   siblings), except that no attempt is made when the event or the live
+ *   lookup supplies a non-empty title for the session, or when a new
+ *   session's lookup failed and its registration was skipped (pinned: "a complete titled event never calls
  *   the claim or the lookup", the live-lookup title tests, and the skipped
  *   registration making no claim in "same when auto-title fails..."). Failed
  *   claims (a failed read or a failed set of the title) are counted across both and retried until the budget is spent, and the
@@ -84,8 +88,9 @@
  *   characters of the title, then escaped, so the logged value can be longer
  *   than 200 characters (pinned). Other log lines are outside this scope: the
  *   `event:<action>` lines carry the session id as received (pinned below),
- *   and the inbox lines (request ids, file names and, in inbox:processing, the
- *   target session id as received) handle them under their own rules (see
+ *   and the inbox lines handle request ids, file names and the target session
+ *   id under their own rules (escaped; the target session id of
+ *   inbox:processing is cut to its first 200 characters first; see
  *   inbox-failures.test.ts). Session ids outside the allowlist get no
  *   counters or sets.
  *
@@ -327,6 +332,69 @@ describe("session enrichment failure (the host lookup throws)", () => {
     assert.deepEqual(codes(h.health), [])
     assert.equal(h.stderr.length, 1)
   })
+
+  test("an id outside the allowlist never enters the set: it does not hold the condition, and the tracked session recovering clears it", async () => {
+    const h = makeHarness()
+    const untracked = "not an allowlisted id"
+    let trackedWorks = false
+    h.deps.describe = { maxFailures: DESCRIBE_BUDGET, lookup: async (id) => {
+      if (id === "ses_tracked" && trackedWorks) return { title: "t", directory: "/real/dir", projectId: "proj_real" }
+      throw new Error(`host lookup exploded ${MARKER}`)
+    } }
+
+    await handleSessionEvent(bareRenamed("ses_tracked"), h.deps)
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION], "the tracked session's failure raises the condition")
+    assert.equal(h.stderr.length, 1)
+
+    for (let round = 0; round < 2; round += 1) {
+      assert.equal(await handleSessionEvent(bareRenamed(untracked), h.deps), null)
+    }
+    assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION], "the untracked id's failure does not change the condition")
+    assert.equal(h.stderr.length, 1, "and adds no stderr line")
+    assert.equal(logsOf(h.logs, "sync:fail").length, 3, "one line for the tracked session, one per skipped event for the untracked id")
+
+    trackedWorks = true
+    assert.equal((await handleSessionEvent(bareRenamed("ses_tracked"), h.deps))?.action, "created")
+    assert.deepEqual(codes(h.health), [], "the tracked session was the only member: the untracked id never joined the set")
+  })
+
+  for (const clearFirst of ["autotitle-failed", "session-describe-failed"] as const) {
+    test(`the autotitle-failed and session-describe-failed conditions are active together and independent (${clearFirst} is cleared first)`, async () => {
+      const h = makeHarness()
+      useClaim(h, 1, async (id, candidate) => {
+        if (id === "ses_untitled") throw new Error(`claim exploded ${MARKER}`)
+        return candidate
+      })
+      await handleSessionEvent(untitledCreated("ses_untitled"), h.deps)
+      assert.deepEqual(codes(h.health), [AUTOTITLE_CONDITION])
+      failingLookup(h, DESCRIBE_BUDGET)
+      assert.equal(await handleSessionEvent(bareRenamed("ses_hollow"), h.deps), null)
+
+      assert.deepEqual([...codes(h.health)].sort(), [AUTOTITLE_CONDITION, DESCRIBE_CONDITION])
+      assert.equal(h.stderr.length, 2, "one DEGRADED line per condition")
+      assert.ok(h.stderr[0]?.startsWith(`session-registry-sync: DEGRADED ${AUTOTITLE_CONDITION}: `), h.stderr[0])
+      assert.ok(h.stderr[1]?.startsWith(`session-registry-sync: DEGRADED ${DESCRIBE_CONDITION}: `), h.stderr[1])
+      const banner = await createFindSessionTool(h.deps).execute({ name: "nobody" }, { sessionID: "ses_self" })
+      assert.ok(banner.content.includes(`degraded (${AUTOTITLE_CONDITION}, since `), "the banner names the autotitle condition")
+      assert.ok(banner.content.includes(`degraded (${DESCRIBE_CONDITION}, since `), "the banner names the describe condition")
+
+      const clearAutotitle = async (): Promise<void> => {
+        assert.equal((await handleSessionEvent(renamedEvent("ses_untitled", "my-name"), h.deps))?.action, "renamed")
+      }
+      const clearDescribe = async (): Promise<void> => {
+        await handleSessionEvent(deletedEvent("ses_hollow"), h.deps)
+      }
+      const [first, second, remaining] =
+        clearFirst === "autotitle-failed"
+          ? [clearAutotitle, clearDescribe, DESCRIBE_CONDITION]
+          : [clearDescribe, clearAutotitle, AUTOTITLE_CONDITION]
+      await first()
+      assert.deepEqual(codes(h.health), [remaining], "clearing one set leaves the other condition active")
+      await second()
+      assert.deepEqual(codes(h.health), [])
+      assert.equal(h.stderr.length, 2, "recovery adds no stderr line")
+    })
+  }
 
   test("deleting the last failed session clears the condition; deleting one of two keeps it", async () => {
     const h = makeHarness()
@@ -816,7 +884,7 @@ describe("lookup budget for a failing NEW session", () => {
     assert.equal(hostText(h).includes(MARKER), false)
   })
 
-  test("a budget of 1 makes exactly one lookup and one sync:fail however many events follow", async () => {
+  test("a budget of 1: five bare session.renamed events for a NEW session make exactly one lookup, one sync:fail and one describe:exhausted", async () => {
     const h = makeHarness()
     const lookups = failingLookup(h, 1)
 
@@ -1065,6 +1133,28 @@ describe("hollow-registration guard scope and the title as a way out of session-
     assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION], "the session stays in the set")
     assert.equal(logsOf(h.logs, "sync:fail").length, 1, "logged once per session while it stays in the set")
   })
+
+  for (const missing of [
+    { name: "only projectId is missing", data: (id: string): Record<string, unknown> => ({ sessionID: id, location: { directory: "/d" } }) },
+    { name: "only directory is missing", data: (id: string): Record<string, unknown> => ({ sessionID: id, projectID: "p" }) },
+  ]) {
+    test(`with the lookup budget spent, an update and an untitled create where ${missing.name} are still skipped without a host call, and an entry-less session stays unregistered`, async () => {
+      const h = makeHarness()
+      const seed = seedRegistry({ ses_other: { name: "other", summary: "other" } })
+      const lookups = failingLookup(h, 1)
+      await handleSessionEvent(bareRenamed("ses_partial_skip"), h.deps)
+      assert.equal(lookups.calls(), 1, "the budget of 1 is spent")
+
+      for (const type of ["session.updated", "session.created"]) {
+        assert.equal(await handleSessionEvent({ type, data: missing.data("ses_partial_skip") }, h.deps), null, type)
+      }
+
+      assert.equal(lookups.calls(), 1, "the spent budget means no further host call")
+      assert.equal(readRegistryText(), seed, "no entry was registered")
+      assert.deepEqual(codes(h.health), [DESCRIBE_CONDITION], "the session stays in the set")
+      assert.equal(logsOf(h.logs, "sync:fail").length, 1, "logged once per session while it stays in the set")
+    })
+  }
 
   test("scope: the guard covers lookup failure only; a lookup that succeeds with empty directory and projectId still registers a partial entry", async () => {
     const h = makeHarness()
@@ -1950,13 +2040,17 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     process.env[MAX_ATTEMPTS_VAR] = "1"
     mock.method(process.stderr, "write", () => true)
     const drained = deferred()
-    let updates = 0
+    const getArgs: unknown[] = []
+    const updateArgs: unknown[] = []
     const ctx = parkedCtx(
       undefined,
       {
-        get: async () => ({ title: "" }),
-        update: async () => {
-          updates += 1
+        get: async (input) => {
+          getArgs.push(input)
+          return { title: "" }
+        },
+        update: async (input) => {
+          updateArgs.push(input)
           throw new Error(`update exploded ${MARKER}`)
         },
       },
@@ -1971,7 +2065,16 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
       await dispose()
     }
 
-    assert.equal(updates, 1)
+    assert.deepEqual(
+      updateArgs,
+      [{ sessionID: "ses_one", title: deriveAutoTitle(DIRECTORY, "ses_one") }],
+      "session.update gets the session id and the derived title",
+    )
+    assert.deepEqual(
+      getArgs,
+      Array.from({ length: 4 }, () => ({ sessionID: "ses_one" })),
+      "three registration lookups (one per event) plus one claim read, each passing the session id only",
+    )
     const logText = readFileSync(join(stateDir, LOG_FILENAME), "utf8")
     assert.equal(logText.split("\n").filter((l) => l.includes('"autotitle:exhausted"')).length, 1)
   })
@@ -2021,12 +2124,12 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     process.env[MAX_ATTEMPTS_VAR] = "2"
     mock.method(process.stderr, "write", () => true)
     const drained = deferred()
-    let gets = 0
+    const getArgs: unknown[] = []
     const ctx = parkedCtx(
       undefined,
       {
-        get: async () => {
-          gets += 1
+        get: async (input) => {
+          getArgs.push(input)
           throw new Error(`get exploded ${MARKER}`)
         },
         update: async () => undefined,
@@ -2042,7 +2145,11 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
       await dispose()
     }
 
-    assert.equal(gets, 2)
+    assert.deepEqual(
+      getArgs,
+      [{ sessionID: "ses_getfail" }, { sessionID: "ses_getfail" }],
+      "each lookup calls session.get with the session id only",
+    )
     const logText = readFileSync(join(stateDir, LOG_FILENAME), "utf8")
     assert.equal(logText.includes(MARKER), false)
     assert.equal(logText.split("\n").filter((l) => l.includes('"describe:exhausted"')).length, 1)
@@ -2058,13 +2165,13 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     })
     seedRegistry({ ses_twice: { summary: "kept" } })
     const drained = deferred()
-    let gets = 0
+    const getArgs: unknown[] = []
     let updates = 0
     const ctx = parkedCtx(
       undefined,
       {
-        get: async () => {
-          gets += 1
+        get: async (input) => {
+          getArgs.push(input)
           throw new Error(`get exploded ${MARKER}`)
         },
         update: async () => {
@@ -2082,7 +2189,11 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
       await dispose()
     }
 
-    assert.equal(gets, 6, "3 failed lookups plus 3 failed claim reads, then neither is asked again")
+    assert.deepEqual(
+      getArgs,
+      Array.from({ length: 6 }, () => ({ sessionID: "ses_twice" })),
+      "3 failed lookups plus 3 failed claim reads, each passing the session id only, then neither is asked again",
+    )
     assert.equal(updates, 0, "a claim whose read fails never reaches session.update")
     const lines = readFileSync(join(stateDir, LOG_FILENAME), "utf8")
       .split("\n")
@@ -2146,12 +2257,14 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     const drained = deferred()
     let gets = 0
     let updates = 0
+    const getArgs: unknown[] = []
     const ctx = parkedCtx(
       undefined,
       {
         // Call 1 is the registration lookup (still untitled); call 2 is the claim, by which time
         // the host session has been titled by someone else.
-        get: async () => {
+        get: async (input) => {
+          getArgs.push(input)
           gets += 1
           return gets === 1 ? { title: "" } : { title: "host-title" }
         },
@@ -2172,22 +2285,23 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     }
 
     assert.equal(gets, 2)
+    assert.deepEqual(getArgs, [{ sessionID: "ses_host" }, { sessionID: "ses_host" }], "both reads pass the session id only")
     assert.equal(updates, 0)
     assert.equal((await entryOf("ses_host"))?.name, "host-title")
   })
 
   test("setup claim treats a whitespace-only host title as untitled: session.update is called once and the entry gets the derived title", async () => {
     const drained = deferred()
-    let gets = 0
-    const updates: Array<{ sessionID: string; title: string }> = []
+    const getArgs: unknown[] = []
+    const updates: Array<{ sessionID: string; title?: string }> = []
     const ctx = parkedCtx(
       undefined,
       {
-        get: async () => {
-          gets += 1
+        get: async (input) => {
+          getArgs.push(input)
           return { title: "   " }
         },
-        update: async (input: { sessionID: string; title: string }) => {
+        update: async (input) => {
           updates.push(input)
           return undefined
         },
@@ -2204,7 +2318,11 @@ describe("SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS", () => {
     }
 
     const derived = deriveAutoTitle(DIRECTORY, "ses_blank")
-    assert.equal(gets, 2, "the registration lookup and the claim each read the session")
+    assert.deepEqual(
+      getArgs,
+      [{ sessionID: "ses_blank" }, { sessionID: "ses_blank" }],
+      "the registration lookup and the claim each read the session, passing the session id only",
+    )
     assert.deepEqual(updates, [{ sessionID: "ses_blank", title: derived }])
     assert.equal((await entryOf("ses_blank"))?.name, derived)
   })

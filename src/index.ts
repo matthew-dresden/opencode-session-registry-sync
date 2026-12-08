@@ -6,8 +6,9 @@
  * 1. An opencode session auto-registers in the shared cross-session
  *    registry (`~/.local/state/opencode/agents-registry.json`) as soon as an
  *    event for it is processed, no manual step. One case is skipped by
- *    design: when the host lookup fails for a new session whose event lacks
- *    directory or projectId, that event registers nothing
+ *    design: for a new session whose event lacks directory or projectId, that
+ *    event registers nothing when the host lookup fails or when the session's
+ *    lookup budget is already spent (the host is then not asked)
  *    (`session-describe-failed`, below).
  * 2. The registration is identified by the session NAME (`session.title`),
  *    stored in the additive `name` field.
@@ -25,17 +26,22 @@
  *    is addressable by name. The claim reads the title with session.get and calls
  *    session.update only when that read returned no title, so an existing
  *    non-empty title is not overwritten by the plugin; a manual rename event
- *    is the authoritative name and is recorded in `renamedFrom`. An attempt
+ *    is the authoritative name and is recorded in `renamedFrom`. Only a host
+ *    whose session surface has both session.get and session.update is
+ *    auto-titled (any other host logs one `autotitle:unavailable` line and no
+ *    attempt is made). On such a host an attempt
  *    is made on a session.created or session.updated/renamed event while the
  *    session has no name (the first attempt usually happens at creation),
  *    except that no attempt is made when the event or the live lookup
- *    supplies a title, or when a new session's lookup failed and its
- *    registration was skipped. A failed attempt is retried on later such
+ *    supplies a non-empty title for the session (it is registered under that
+ *    title, so there is nothing to claim), or when a new session's lookup
+ *    failed and its registration was skipped. A failed attempt is retried on later such
  *    events within a bounded per-session budget
  *    (`autoTitle.attempts` counts failed attempts across both event kinds,
  *    whether the claim failed reading or setting the title;
  *    SESSION_REGISTRY_SYNC_AUTOTITLE_MAX_ATTEMPTS, default 3), so for an
- *    allowlisted session id events do not storm the API (an id outside the
+ *    allowlisted session id at most that many failed claims are made, after
+ *    which no claim is made until its counter is removed (an id outside the
  *    allowlist has no budget, see below). A counter is removed on session deletion, when
  *    the session is found already named (an event arrives for a session whose
  *    registry entry already has a name), and whenever an event leaves the
@@ -115,10 +121,11 @@
  * `.req.json` remains in the messages dir; that memory is cleared when the
  * file is removed. The condition clears on the next successful response
  * write while no other write is pending; a drop does not clear it),
- * `session-describe-failed` (the host session lookup failed for a NEW
- * session whose event lacks directory or projectId, so that event's
- * registration was skipped instead of registering an entry without them; the
- * skip applies to a session.updated / session.renamed, or a session.created
+ * `session-describe-failed` (the registration of a NEW session whose event
+ * lacks directory or projectId was skipped instead of registering an entry
+ * without them, because the host session lookup failed or because the
+ * session's failed lookups already reached their budget and the host is no
+ * longer asked; the skip applies to a session.updated / session.renamed, or a session.created
  * without a title, for a session with no registry entry; the
  * guard covers a lookup failure only: a lookup that succeeds with an empty
  * directory or projectId, and a title-bearing session.created event, which
@@ -155,8 +162,9 @@
  * first 200 chars of the title, then escaped, so the logged value can be
  * longer than 200 chars. Other log lines are outside this scope: the
  * `event:<action>` lines carry the session id as received, and the inbox
- * lines (request ids, file names and, in inbox:processing, the target
- * session id as received) follow their own rules. The
+ * lines follow their own rules: request ids and file names are escaped, and
+ * in inbox:processing the target session id is cut to its first 200 chars and
+ * then escaped (so it can be longer than 200 chars). The
  * `sync:fail` line of a skipped registration is logged once per session
  * while it stays in the `session-describe-failed` set (it is logged again if
  * the session left the set and later fails anew). There are TWO independent
@@ -203,18 +211,21 @@
  * SESSION_REGISTRY_SYNC_INBOX_MAX_REQUEST_BYTES is invalid ('not a regular
  * file' / 'too large') and is never opened. Any other entry is opened with
  * O_NONBLOCK|O_NOFOLLOW (a FIFO swapped in after the lstat cannot block the
- * open; a symlink raced in fails with ELOOP and is 'unreadable'), re-checked
+ * open; a symlink raced in fails the open, with ELOOP (EMLINK on some
+ * platforms), and is 'unreadable'), re-checked
  * with fstat, and read for at most min(fstat size, cap) + 1 bytes: content
  * read that exceeds the cap is 'too large'. The fstat size only bounds the
  * read: growth after the fstat of a file below the cap is not detected as
- * 'too large'; the bytes read are judged as read (a truncated prefix is
- * judged 'invalid JSON'). A request file that is invalid (torn, not a JSON
+ * 'too large'; the bytes read are judged as read (a prefix that cuts the
+ * object short is judged 'invalid JSON'). A request file that is invalid (torn, not a JSON
  * object, missing toSessionId or question, not a regular file, too large) is
  * deliberately log-only: `inbox:request-invalid`
  * once per file signature (the lstat's size + mtime), no content, no stderr,
  * no condition, no response file; the messages dir is shared by every
  * session on the host, so the writer of the file owns the fix. Such a file
- * is skipped unread while its signature is unchanged. A file is 'unreadable'
+ * is skipped unread while its signature is unchanged; a rewrite that changes
+ * size or mtime is judged again (including one that lands while the file is
+ * being read). A file is 'unreadable'
  * when lstat, open, fstat, read or close fails with an error other than
  * ENOENT (for example EACCES, or ELOOP when a symlink was raced in): it is
  * retried every tick (no signature is stored) and logged as
@@ -348,12 +359,13 @@ const RENAMED_FROM_LIMIT = 10
 const AUTO_TITLE_ID_CHARS = 8
 
 /**
- * Number of leading characters of a host-supplied session title kept for the
- * `autotitle:ok` log field. The slice is taken first and escaped afterwards,
- * so the logged value can be longer than this (each escaped control
- * character becomes a six-character `\uXXXX` sequence).
+ * Number of leading characters of a host-supplied free-text value (the session
+ * title of `autotitle:ok`, the target session id of `inbox:processing`) kept
+ * for a log field. The slice is taken first and escaped afterwards (see
+ * capAndEscape), so the logged value can be longer than this (each escaped
+ * control character becomes a six-character `\uXXXX` sequence).
  */
-const LOG_TITLE_MAX_CHARS = 200
+const LOG_FIELD_MAX_CHARS = 200
 
 /** Derived auto-title format: <project-dir-basename>-<session-id-short>. */
 export function deriveAutoTitle(directory: string, sessionId: string): string {
@@ -744,6 +756,11 @@ function isTrackedSessionId(raw: string): boolean {
 /** Escape control characters as \uXXXX so the text stays on one line. */
 function escapeControl(text: string): string {
   return text.replace(CONTROL_CHARS, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)
+}
+
+/** First LOG_FIELD_MAX_CHARS characters of a host-supplied value, then escaped (so the result can be longer). */
+function capAndEscape(text: string): string {
+  return escapeControl(text.slice(0, LOG_FIELD_MAX_CHARS))
 }
 
 /** errno code when present (EACCES, EISDIR...), otherwise the error class name; always allowlisted. */
@@ -1276,7 +1293,7 @@ async function resolveUntitledName(
     const effective = await claim(sessionId, candidate)
     deps.log("autotitle:ok", {
       sessionId: token,
-      title: escapeControl(effective.slice(0, LOG_TITLE_MAX_CHARS)),
+      title: capAndEscape(effective),
     })
     return effective
   } catch (err: unknown) {
@@ -1300,9 +1317,10 @@ const DESCRIBE_BUDGET_SPENT_CODE = "DESCRIBE_BUDGET_SPENT"
 
 /**
  * Fill missing title/directory/projectId from the live session. The guard
- * covers a lookup failure only: when the lookup fails for a session that has
- * no registry entry yet and whose event lacks directory or projectId, the
- * failure throws SessionDescribeError and the event is skipped (reported
+ * covers a failed lookup (and the spent lookup budget that follows failed
+ * lookups) only: for a session that has no registry entry yet and whose event
+ * lacks directory or projectId, a failed lookup (or a spent budget, in which
+ * case the host is not asked) throws SessionDescribeError and the event is skipped (reported
  * through `session-describe-failed`) instead of registering an entry without
  * them. A lookup that succeeds with an empty directory or projectId still
  * registers what it was given, and a title-bearing session.created event is
@@ -2019,7 +2037,7 @@ export function startInbox(
     if (pending.size === 0) deps.health.clear("inbox-response-write-failed")
   }
 
-  /** Give up on an answer whose deadline passed: the asker has already timed out. */
+  /** Give up on an answer whose retry deadline (requestTimeoutMs from its first failed write) passed. */
   const dropResponse = (requestId: string, entry: PendingResponse): void => {
     pending.delete(requestId)
     abandoned.add(requestId)
@@ -2129,7 +2147,7 @@ export function startInbox(
    * Read at most `min(fstat size, maxRequestBytes) + 1` bytes through an
    * opened handle. The entry may have been swapped in or changed after the
    * lstat, so the open is O_NONBLOCK|O_NOFOLLOW (a FIFO cannot block it, a
-   * symlink is not followed: ELOOP) and the handle is re-checked with fstat
+   * symlink is not followed: the open fails) and the handle is re-checked with fstat
    * (not a regular file is rejected). Content read that exceeds the cap is
    * `too large`. The fstat size only bounds the read: growth after the fstat
    * of a file below the cap is not detected as `too large`; the bytes read
@@ -2161,8 +2179,8 @@ export function startInbox(
    * it identifies as non-regular or over the cap is never opened. Any other
    * entry is opened by readBounded, which re-checks it with fstat and bounds
    * the read. An invalid file with an unchanged lstat signature is skipped
-   * unread (stat taken before the read, so a concurrent rewrite is re-judged
-   * next tick); every non-ENOENT error from the calls above makes the file
+   * unread (the signature comes from the lstat taken before the read, so a
+   * rewrite that lands during the read is judged on the next tick); every non-ENOENT error from the calls above makes the file
    * `unreadable`.
    */
   const readRequest = async (file: string): Promise<FileRequest | undefined> => {
@@ -2207,7 +2225,8 @@ export function startInbox(
   }
 
   const deliver = async (requestId: string, req: FileRequest): Promise<void> => {
-    deps.log("inbox:processing", { requestId, toSessionId: req.toSessionId })
+    const safeId = escapeControl(requestId)
+    deps.log("inbox:processing", { requestId: safeId, toSessionId: capAndEscape(req.toSessionId) })
     let response: FileResponse
     try {
       const reply = await askAndWaitForReply(
@@ -2219,11 +2238,11 @@ export function startInbox(
         undefined,
       )
       response = { requestId, reply, createdAt: Date.now() }
-      deps.log("inbox:responded", { requestId, replyChars: reply.length })
+      deps.log("inbox:responded", { requestId: safeId, replyChars: reply.length })
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err)
       response = { requestId, error: errMsg, createdAt: Date.now() }
-      deps.log("inbox:process-error", { requestId, error: errMsg })
+      deps.log("inbox:process-error", { requestId: safeId, error: errMsg })
     }
     try {
       await writeResponse(requestId, response, false)
@@ -2274,6 +2293,10 @@ export function startInbox(
       void deliver(requestId, req)
     }
   }
+  // `void tick()` leaves no unhandled rejection: runTick catches the failures of
+  // the listing and of the registry read and reports them through the loud
+  // channels (the logger never throws; reportDegraded routes a throwing stderr
+  // writer to the last resort).
   const timer = setInterval(() => void tick(), INBOX_POLL_MS)
   timer.unref?.()
   onDispose(async () => {
