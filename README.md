@@ -71,7 +71,7 @@ pin (the same consumption shape as the other estate plugin repos):
 ```jsonc
 {
   "plugins": [
-    "git+https://github.com/matthew-dresden/opencode-session-registry-sync-mac-dev.git#v1.0.0"
+    "git+https://github.com/matthew-dresden/opencode-session-registry-sync.git#v1.0.0"
   ]
 }
 ```

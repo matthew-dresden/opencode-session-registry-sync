@@ -18,12 +18,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/matthew-dresden/opencode-session-registry-sync-mac-dev.git"
+    "url": "git+https://github.com/matthew-dresden/opencode-session-registry-sync.git"
   },
   "bugs": {
-    "url": "https://github.com/matthew-dresden/opencode-session-registry-sync-mac-dev/issues"
+    "url": "https://github.com/matthew-dresden/opencode-session-registry-sync/issues"
   },
-  "homepage": "https://github.com/matthew-dresden/opencode-session-registry-sync-mac-dev#readme",
+  "homepage": "https://github.com/matthew-dresden/opencode-session-registry-sync#readme",
   "keywords": [
     "opencode",
     "opencode-plugin",

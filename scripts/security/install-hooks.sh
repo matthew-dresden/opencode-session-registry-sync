@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install hooks for opencode-session-registry-sync-mac-dev.
+# Install hooks for opencode-session-registry-sync.
 # This repo keeps its hooks in .githooks (the repo-specific hook dir shared
 # with scan_diff.py), not githooks; core.hooksPath is repointed there.
 # Gitleaks must be installed: every hook in .githooks depends on it.
