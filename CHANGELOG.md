@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.2] - 2026-12-10
+
+### Fixed
+
+- point the package and docs URLs at the renamed repository (#24)
+
 ## [1.1.1] - 2026-12-08
 
 ### Fixed
