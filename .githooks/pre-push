@@ -1,47 +1,70 @@
 #!/bin/zsh
-# pre-push hook: gitleaks full scan, then reject pushes containing secrets
-# or em-dashes.
-# Stage 2 logic lives in scan_diff.py (shared with the auto-sync script).
+# pre-push hook: reject pushes containing secrets or em-dashes.
+# Stage 1 (AzDO 2982, owner approved 2026-12-08): the gitleaks secret scan is
+# scoped to the commits the push transfers, via
+# scripts/security/scan-push-range.sh. Unrelated tags and branches that are
+# not ancestors of a pushed tip no longer block a push; the full-history scan
+# still runs in CI (.github/workflows/security.yml), so a missing local hook
+# cannot skip the gate. Stage 2 logic lives in scan_diff.py (shared with the
+# auto-sync script) and is unchanged.
+#
+# git hands the ref-update lines to this hook on stdin ONCE. Stage 1 consumes
+# stdin itself (push_input=$(cat) inside the scan script), so this hook
+# captures the input first and then feeds both stages explicitly; leaving
+# stage 2 to read the hook's stdin after stage 1 has consumed it would hand
+# stage 2 a silent EOF (zero lines, nothing scanned).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-# Stage 1: gitleaks full scan of the repository.
+push_input=$(cat || true)
+
+# Stage 1: gitleaks scan of the pushed range.
 # Remediation: real credentials come from AWS SSM Parameter Store /
 # Secrets Manager at runtime; test crypto material is generated at
 # runtime and never stored in the tree.
-GITLEAKS="$(command -v gitleaks || true)"
-if [ -z "$GITLEAKS" ]; then
-  if [ -x "$HOME/.local/bin/gitleaks" ]; then
-    GITLEAKS="$HOME/.local/bin/gitleaks"
-  else
-    echo "ERROR: gitleaks not found on PATH or at \$HOME/.local/bin/gitleaks." >&2
-    echo "Install gitleaks 8.30.1 from https://github.com/gitleaks/gitleaks/releases," >&2
-    echo "then re-run the push." >&2
+if [ -n "$push_input" ]; then
+  if ! printf '%s\n' "$push_input" | bash scripts/security/scan-push-range.sh; then
+    cat >&2 <<'MSG'
+
+SECRET-SHAPED MATERIAL FOUND IN THE PUSHED RANGE (OR THE SCAN COULD NOT RUN): PUSH BLOCKED.
+Remediation:
+  - Real credentials come from AWS SSM Parameter Store / Secrets Manager at
+    runtime; test crypto material is generated at runtime and never stored in
+    the tree. Remove the finding from the pushed commits.
+  - Full history is still scanned by CI (.github/workflows/security.yml) on
+    the next branch or PR run; a finding outside this push's range is caught
+    there.
+  - Purging history (git filter-repo) is only for real secrets, and only as
+    an owner decision.
+MSG
     exit 1
   fi
 fi
-if ! "$GITLEAKS" detect --config .gitleaks.toml --redact; then
-  echo "ERROR: gitleaks findings in repository history; push rejected." >&2
-  echo "Remediation: fetch real secrets at runtime from AWS SSM Parameter Store or" >&2
-  echo "Secrets Manager; generate test material at runtime; purge the finding" >&2
-  echo "from history before pushing." >&2
-  exit 1
-fi
 
-# Stage 2: hygiene scan of outgoing commits (existing behavior).
+# Stage 2: hygiene scan of outgoing commits (existing behavior). The loop is
+# fed the captured input explicitly (see the stdin note above); its body is
+# byte-identical, and the loop group propagates its exit status so the hook
+# still exits with FAILED exactly as before.
 EMPTY_TREE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 FAILED=0
 
-while read -r local_ref local_sha remote_ref remote_sha; do
-  [[ "$local_sha" == "0000000000000000000000000000000000000000" ]] && continue
-  if [[ "$remote_sha" == "0000000000000000000000000000000000000000" ]]; then
-    base="$EMPTY_TREE"
-  else
-    base="$remote_sha"
-  fi
-  if ! python3 .githooks/scan_diff.py --range "${base}..${local_sha}"; then
+if [ -n "$push_input" ]; then
+  if ! printf '%s\n' "$push_input" | {
+    while read -r local_ref local_sha remote_ref remote_sha; do
+      [[ "$local_sha" == "0000000000000000000000000000000000000000" ]] && continue
+      if [[ "$remote_sha" == "0000000000000000000000000000000000000000" ]]; then
+        base="$EMPTY_TREE"
+      else
+        base="$remote_sha"
+      fi
+      if ! python3 .githooks/scan_diff.py --range "${base}..${local_sha}"; then
+        FAILED=1
+      fi
+    done
+    exit "$FAILED"
+  }; then
     FAILED=1
   fi
-done
+fi
 
 exit "$FAILED"
