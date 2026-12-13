@@ -79,6 +79,14 @@ jobs:
         shell: bash
         run: npm ci
 
+      - name: Install zsh (the pre-push hook's shebang; the security-hooks suite execs the real hook)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zsh
+          zsh --version
+
       - name: Install pinned gitleaks (the security-hooks suite drives the scanner)
         shell: bash
         run: |
