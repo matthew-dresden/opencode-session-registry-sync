@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.3] - 2026-12-13
+
+### Fixed
+
+- the pre-push secret scan is scoped to the pushed range (AzDO 2982) (#26)
+
 ## [1.1.2] - 2026-12-10
 
 ### Fixed
