@@ -320,9 +320,13 @@ Security gates:
 
 - Local: `.githooks/` (installed via `npm run prepare` ->
   `scripts/security/install-hooks.sh`, which sets `core.hooksPath`).
-  `pre-commit` runs gitleaks on staged changes; `pre-push` runs a full-history
-  gitleaks scan plus `scan_diff.py` (rejects secret-shaped content and lint
-  classes: em-dash, CJK/fullwidth/mojibake codepoints).
+  `pre-commit` runs gitleaks on staged changes; `pre-push` runs a gitleaks
+  scan scoped to the pushed commit range
+  (`scripts/security/scan-push-range.sh`, AzDO 2982; the full-history
+  gitleaks scan remains as the CI backstop in
+  `.github/workflows/security.yml`) plus `scan_diff.py` (rejects
+  secret-shaped content and lint classes: em-dash, CJK/fullwidth/mojibake
+  codepoints).
 - CI: `.github/workflows/security.yml` runs gitleaks (pinned 8.30.1,
   checksum-verified) over full history on pushes to `main` and PRs, with
   `.gitleaks.toml` as the gate config. House rule: no secret-shaped material
