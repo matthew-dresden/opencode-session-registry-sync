@@ -283,7 +283,7 @@ describe("README documents the repository controls without overstating them", ()
   it("names the actionlint check and every check the PR workflows report", () => {
     const text = readmeSection()
     assert.ok(text.includes("`actionlint`"))
-    for (const workflow of ["ci.yml", "security.yml", "actionlint.yml"]) {
+    for (const workflow of ["ci.yml", "security.yml", "actionlint.yml", "verdict-gate.yml"]) {
       const source = readFileSync(join(repoRoot, ".github/workflows", workflow), "utf8")
       const jobs = [...(source.split(/^jobs:\s*$/m)[1] ?? "").matchAll(/^ {2}([a-z][\w-]*):\s*$/gm)].map(
         (match) => match[1] ?? "",
@@ -389,5 +389,64 @@ describe("actionlint workflow shape", () => {
     assert.notEqual(step, "")
     assert.match(step, /shell: bash/)
     assert.match(step, /run: \.\/actionlint -color/)
+  })
+})
+
+describe("the verdict gate's required-checks input mirrors the reported checks", () => {
+  const gateRequiredChecks = () => {
+    const source = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    const match = /^ *required-checks: "([^"]+)"/m.exec(source)
+    assert.ok(match, "verdict-gate.yml carries a quoted required-checks input")
+    return (match[1] ?? "").split(",").map((name) => name.trim()).filter((name) => name !== "")
+  }
+
+  it("the gate requires exactly the reported checks minus the documented exclusions", () => {
+    const workflowDir = join(repoRoot, ".github/workflows")
+    const emitted = new Set<string>()
+    for (const workflow of ["ci.yml", "security.yml", "actionlint.yml", "verdict-gate.yml"]) {
+      const source = readFileSync(join(workflowDir, workflow), "utf8")
+      const jobsBlock = source.split(/^jobs:\s*$/m)[1] ?? ""
+      for (const match of jobsBlock.matchAll(/^ {2}([a-z][\w-]*):\s*$/gm)) emitted.add(match[1] ?? "")
+      for (const match of jobsBlock.matchAll(/^ {4}name:\s*(.+?)\s*$/gm)) {
+        const name = (match[1] ?? "").replace(/^["']|["']$/g, "")
+        if (name !== "") emitted.add(name)
+      }
+    }
+    // The gate cannot attest itself (its own run is in flight while it runs);
+    // version-immutability is skipped by design for release-bot PRs, so no
+    // verdict could attest it there.
+    const exclusions = new Set(["version-immutability", "verdict-gate"])
+    const expected = [...emitted].filter((name) => !exclusions.has(name)).sort()
+    assert.deepEqual(gateRequiredChecks().sort(), expected)
+  })
+
+  it("comment re-runs stay guarded to pull-request comments", () => {
+    const source = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    assert.match(source, /github\.event\.issue\.pull_request != null/)
+  })
+
+  it("rides pull_request with the push types; the platform-blocked pull_request_target is gone", () => {
+    const source = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    const code = source.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n")
+    assert.match(source, /^on:\n {2}pull_request:\n {4}types: \[opened, synchronize, reopened\]\n {2}issue_comment:\n {4}types: \[created, edited\]$/m, "the pull_request trigger with push types and the guarded issue_comment re-run are missing")
+    assert.doesNotMatch(code, /pull_request_target/, "pull_request_target is platform-blocked and must not be a live trigger")
+    assert.match(source, /github\.event_name == 'pull_request' \|\| github\.event\.issue\.pull_request != null/, "the job's event-name guard must match the pull_request trigger")
+  })
+
+  it("the gate job grants exactly the composite's API reads, declared at the job level", () => {
+    const source = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
+    assert.doesNotMatch(source, /^permissions:/m, "permissions must be declared once, on the job, not at the workflow level")
+    const lines = source.split("\n")
+    const start = lines.findIndex((line) => /^ {4}permissions:\s*$/.test(line))
+    assert.ok(start !== -1, "the job-level permissions block is missing")
+    const end = lines.findIndex((line, index) => index > start && line.trim() !== "" && !/^ {6}/.test(line))
+    const block = (end === -1 ? lines.slice(start) : lines.slice(start, end))
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"))
+    assert.deepEqual(
+      block,
+      ["permissions:", "contents: read", "pull-requests: read", "checks: read"],
+      "the job must grant exactly contents: read, pull-requests: read, checks: read - no fourth permission, nothing removed",
+    )
   })
 })
