@@ -268,8 +268,9 @@ them): registry write failures during event sync are logged only.
 
 ## Pipeline
 
-Standard estate plugin pipeline (CI on PRs, validation plus release PR on
-main, tags `v*` create GitHub Releases). Every CI job invokes the npm target a
+Standard estate plugin pipeline (CI on PRs, validation on main; releases
+ride the shared release kit's reusable workflow, tags `v*` create GitHub
+Releases). Every CI job invokes the npm target a
 developer runs (1:1 wiring; `npm run ci` = check + test + hygiene).
 
 CI jobs (`.github/workflows/ci.yml`, on pull_request):
@@ -290,31 +291,27 @@ on every pull request; it has no npm target. See "Repository controls".
 
 Release flow:
 
-1. Push to `main` triggers `.github/workflows/main-validation.yml`: the
-   `validate` job reruns the full gate set; `release-pr` calculates the next
-   version from conventional commits since the last `v*` tag, bumps
-   `package.json`, appends `CHANGELOG.md`, publishes the result to
-   `release/vX.Y.Z` with `ci/publish_release_branch.py`, and opens a
-   `chore(release): vX.Y.Z` PR. Another push to `main` before that PR is merged
-   recomputes the same version:
-   - If `release/vX.Y.Z` already exists on the remote, the new release commit
-     is added on top of it and also merges in the current `main` when the
-     branch does not already contain it. If the branch already holds the same
-     tree and contains `main`, nothing is pushed.
-   - The update is always a plain push: no force flag, no lease. A rejected
-     push fails the job, as does a `git ls-remote` failure other than "branch
-     not found". If the branch is absent and the release tree equals `main`
-     (nothing to release), the job also fails without pushing.
-   - The `Open release PR` step runs `gh pr list --state open` for
-     `release/vX.Y.Z` into `main`: if any open PR is reported it creates no new
-     one, otherwise it creates one, and a failing `gh pr list` fails the job.
-     This is pinned by a test that executes the step's script with a stub `gh`;
-     the query is limited to open PRs, so a closed PR is not counted.
-2. Merging the release PR triggers `.github/workflows/tag-release.yml`, which
-   tags `vX.Y.Z` on the release commit and creates the GitHub Release from the
-   changelog section.
+1. `.github/workflows/release.yml` is a SHA-pinned reusable-workflow caller of
+   the shared release kit (`matthew-dresden/opencode-release-kit`, AzDO
+   #2962; the verdict-gate caller's pattern). Every push of conventional
+   commits to `main` opens or refreshes the `chore(release): vX.Y.Z` pull
+   request: the highest bump across the commits since the last `v*` tag, with
+   the bumped `package.json` and the generated changelog block riding the
+   release branch.
+2. Merging the release PR (itself a push of a `chore(release):` commit) tags
+   `vX.Y.Z` and creates the GitHub Release with notes generated from the
+   merged pull requests. Tags are immutable release coordinates, created only
+   by the release automation, never by hand; the kit's executor refuses to
+   move an existing tag.
 3. A canary-gated `publish` job can later publish to GitHub Packages, but only
    on explicit `workflow_dispatch` with `REGISTRY_READY == 'true'`.
+
+Caller contract (pinned by `tests/release-caller.test.ts`): the caller pins
+the kit's main commit SHA and restates the same SHA as the required `kit-ref`
+input (a Dependabot pin bump that skips the input fails loud); the existing
+`GH_APP_ID` / `GH_APP_PRIVATE_KEY` repo secrets pass as the named
+`app-id` / `app-private-key` workflow-call secrets, never `secrets: inherit`;
+the release-bot identity comes from the `RELEASE_BOT_LOGIN` repo variable.
 
 Security gates:
 
@@ -351,11 +348,11 @@ Security gates:
 | `scripts/check-tarball.mjs` | Tarball gate CLI: packs, lists, and reports via the policy module (runs unconditionally, so it cannot fail open) |
 | `scripts/tarball-policy.mjs` | Tarball policy: member allowlist (`ALLOWED_MEMBERS`; any other member fails) and secret-leak patterns |
 | `scripts/security/install-hooks.sh` | Installs `.githooks/` via `core.hooksPath` (prepare wiring) |
-| `ci/` | Release pipeline helpers (version calc, changelog, PR-title and release-commit checks, fast-forward release-branch publishing) |
-| `tests/release-branch.test.ts` | Release-branch publishing tests (real git against a bare remote with `receive.denyNonFastForwards`, a rejecting `pre-receive` hook, and a recording `git` shim pinning the plain push), annotation escaping, the "Open release PR" step executed with a stub `gh`, the release-pr job shape, and a YAML-safety guard over every workflow's inline `run:` scalars |
+| `ci/` | The checks the pull-request gate runs locally (PR-title validation, release-commit detection, version-immutability scanning) |
+| `tests/release-caller.test.ts` | The release caller's shape tests: kit pin, kit-ref equality, named-secrets surface, triggers + `permissions: {}`, canary-gated publish path, superseded-machinery removal |
 | `.github/workflows/ci.yml` | PR checks (see table above) |
-| `.github/workflows/main-validation.yml` | Push-to-main validation + release PR |
-| `.github/workflows/tag-release.yml` | Tag `v*` on release commits + GitHub Release |
+| `.github/workflows/main-validation.yml` | Push-to-main validation (skip-check + validate) |
+| `.github/workflows/release.yml` | The kit caller: the release-PR arm and the tag/release arm (SHA-pinned, AzDO #2962) + the canary-gated publish job |
 | `.github/workflows/security.yml` | gitleaks 8.30.1 full-history scan (checksum-verified) |
 | `.github/workflows/actionlint.yml` | actionlint 1.7.12 over all workflows on every PR (digest-verified download) |
 | `.github/CODEOWNERS` | Owner routing for the guarded paths (see Repository controls) |
