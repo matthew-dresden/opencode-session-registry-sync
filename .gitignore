@@ -22,3 +22,5 @@ coverage/
 # Environment files - never store them; secrets come from AWS SSM at runtime
 .env
 .env.*
+reports/
+.stryker-tmp/

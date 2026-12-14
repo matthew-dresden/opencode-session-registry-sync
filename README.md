@@ -350,9 +350,11 @@ Security gates:
 | `scripts/security/install-hooks.sh` | Installs `.githooks/` via `core.hooksPath` (prepare wiring) |
 | `ci/` | The checks the pull-request gate runs locally (PR-title validation, release-commit detection, version-immutability scanning) |
 | `tests/release-caller.test.ts` | The release caller's shape tests: kit pin, kit-ref equality, named-secrets surface, triggers + `permissions: {}`, canary-gated publish path, superseded-machinery removal; plus the workflow YAML-safety guard ported from the retired release-branch suite (every workflow's inline plain `run:` scalars; the silently-misparsed scalar class actionlint does not cover) |
+| `tests/mutation-caller.test.ts` | The mutation-report caller's shape tests (AzDO #2963): kit pin at a 40-hex sha, pull_request-only trigger, exact `contents: read` grant, no secrets, and the repo-local Stryker wiring (break null, report paths, command/script equality, devDependency) |
 | `.github/workflows/ci.yml` | PR checks (see table above) |
 | `.github/workflows/main-validation.yml` | Push-to-main validation (skip-check + validate) |
 | `.github/workflows/release.yml` | The kit caller: the release-PR arm and the tag/release arm (SHA-pinned, AzDO #2962) + the canary-gated publish job |
+| `.github/workflows/mutation-report.yml` | The kit caller: the advisory StrykerJS mutation report on every PR (SHA-pinned, AzDO #2963) |
 | `.github/workflows/security.yml` | gitleaks 8.30.1 full-history scan (checksum-verified) |
 | `.github/workflows/actionlint.yml` | actionlint 1.7.12 over all workflows on every PR (digest-verified download) |
 | `.github/CODEOWNERS` | Owner routing for the guarded paths (see Repository controls) |
@@ -366,7 +368,7 @@ Security gates:
 - **CODEOWNERS** (`.github/CODEOWNERS`): `@matthew-dresden` owns every path (`*`) and has explicit rules for these guarded paths: `.github/`, `.gitleaks.toml`, `.githooks/`, `scripts/security/`, `scripts/`, `ci/`, `package.json`, `package-lock.json`, and `tsconfig.json`. CODEOWNERS routes review requests to the owner (GitHub does not request a review from a pull request's own author). It blocks a merge only when "Require review from Code Owners" is enabled in branch protection, a setting configured outside this repository's files. A test (`tests/repo-controls.test.ts`) fails if an explicit rule names a path that no longer exists.
 - **Pull request template** (`.github/PULL_REQUEST_TEMPLATE.md`): the verdict gate, a process policy. A PR stays draft until the code, test, doc, security, and changes-manifest judge verdicts all cover the current head. Any new commit voids prior verdicts. A merge needs a registered verdict-marker approval from an authorized actor plus green required checks, never green CI alone. The marker registry is declared by the repository owner outside this repository.
 - **Automerge gate** (`.github/workflows/automerge.yml` with `scripts/automerge-gate.mjs`): the arming-point check for that verdict-gate policy. The Automerge workflow enables a pull request's auto-merge only after the gate finds the declared writer's latest marker comment carrying the marker string (`VERDICT-PANEL: APPROVED`) and the pull request's current head sha; a stale-head or absent verdict is one typed refusal line and disarms an armed auto-merge, and an undeclared writer fails closed. The declared writer is the `RELEASE_JUDGE_BOT_LOGIN` repository variable, declared by the repository owner outside this repository's files. Check-greenness at merge time stays with branch protection's required checks.
-- **Status checks the workflows report**: from `.github/workflows/ci.yml`: `pr-title`, `typecheck`, `build`, `test`, `license-check`, `tarball-check`, `hygiene`, and `version-immutability`; from `.github/workflows/security.yml`: `gitleaks`; from `.github/workflows/actionlint.yml`: `actionlint`. `actionlint` runs on every pull request (the trigger has no path filter, so it always reports), and `verdict-gate` runs on every pull request from `.github/workflows/verdict-gate.yml` - the release kit's dual-gate merge check, fail-closed until the owner declares the verdict writer and the judge panel posts a verdict attesting the current head. Which checks are required, and whether a verdict approval is technically enforced, is configured in the repository's branch protection settings, not by this repository's files.
+- **Status checks the workflows report**: from `.github/workflows/ci.yml`: `pr-title`, `typecheck`, `build`, `test`, `license-check`, `tarball-check`, `hygiene`, and `version-immutability`; from `.github/workflows/security.yml`: `gitleaks`; from `.github/workflows/actionlint.yml`: `actionlint`. `actionlint` runs on every pull request (the trigger has no path filter, so it always reports), and `verdict-gate` runs on every pull request from `.github/workflows/verdict-gate.yml` - the release kit's dual-gate merge check, fail-closed until the owner declares the verdict writer and the judge panel posts a verdict attesting the current head. Also on every pull request, advisory (never required): `mutation-report` from `.github/workflows/mutation-report.yml`, the kit caller's StrykerJS score (AzDO #2963 phase 1). Which checks are required, and whether a verdict approval is technically enforced, is configured in the repository's branch protection settings, not by this repository's files.
 
 ## Development
 
@@ -377,7 +379,29 @@ npm test               # behavioral tests (node:test via tsx)
 npm run check          # typecheck + compile + syntax + license + tarball gates
 npm run hygiene        # secret + lint-class scan over the committed tree
 npm run ci             # the full CI gate set: check + test + hygiene
+npm run mutation       # the StrykerJS mutation report (advisory; AzDO #2963 phase 1)
 ```
+
+### Mutation testing (advisory report, AzDO #2963 phase 1)
+
+Every pull request runs the kit's mutation report (`.github/workflows/mutation-report.yml`,
+calling the shared kit's reusable workflow, SHA-pinned): StrykerJS mutates
+`src/**/*.ts` and runs the `test:mutation` suite (the fast logic suites -
+`config`, `name-lookup`, `registry-sync`, `loud-failure`) once per mutant, then
+publishes the mutation score and the surviving-mutant table to the job
+summary, and the full JSON/HTML report pair as the `mutation-report` artifact.
+The run is
+advisory: `stryker.config.json` sets `thresholds.break` to `null`, the check is
+not in the verdict gate's required list, and a low score never fails a pull
+request. It exists to enumerate the surviving mutants automatically instead of
+every judge panel hand-probing for them; a minimum-score gate is the AzDO item's
+phase 2 and lands only once scores stabilize. Run it locally with `npm run mutation`.
+Measured baseline on the introduced surface (macOS arm64, node 22, concurrency 3):
+score 51.62% over 1606 mutants in 46.5 minutes - read it as a floor for the code
+the excluded heavy suites exercise (`title-enrichment-failures`, `inbox-failures`
+kill many of those survivors in reality; the per-mutant command price keeps them
+out for now, and widening the command is the declared follow-up). CI publishes
+the authoritative per-PR score.
 
 Tests are isolated through the `SESSION_REGISTRY_SYNC_STATE_DIR` override:
 each test points the plugin core at a fresh temp state dir, so the suite makes
