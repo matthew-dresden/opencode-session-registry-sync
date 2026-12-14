@@ -44,10 +44,13 @@
     "check:version": "python3 -m ci.check_version_immutability --base-ref origin/main",
     "check": "npm run check:type && npm run compile && npm run check:syntax && npm run check:license && npm run check:tarball",
     "test": "tsx --test tests/*.test.ts",
+    "test:mutation": "tsx --test tests/config.test.ts tests/name-lookup.test.ts tests/registry-sync.test.ts tests/loud-failure.test.ts",
+    "mutation": "stryker run",
     "hygiene": "python3 .githooks/scan_diff.py --tree",
     "ci": "npm run check && npm test && npm run hygiene"
   },
   "devDependencies": {
+    "@stryker-mutator/core": "^10.1.1",
     "@types/node": "^26.6.11",
     "tsx": "^4.0.0",
     "typescript": "^5.0.0"

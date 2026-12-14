@@ -350,9 +350,11 @@ Security gates:
 | `scripts/security/install-hooks.sh` | Installs `.githooks/` via `core.hooksPath` (prepare wiring) |
 | `ci/` | The checks the pull-request gate runs locally (PR-title validation, release-commit detection, version-immutability scanning) |
 | `tests/release-caller.test.ts` | The release caller's shape tests: kit pin, kit-ref equality, named-secrets surface, triggers + `permissions: {}`, canary-gated publish path, superseded-machinery removal; plus the workflow YAML-safety guard ported from the retired release-branch suite (every workflow's inline plain `run:` scalars; the silently-misparsed scalar class actionlint does not cover) |
+| `tests/mutation-caller.test.ts` | The mutation-report caller's shape tests (AzDO #2963): kit pin at a 40-hex sha, pull_request-only trigger, exact `contents: read` grant, no secrets, and the repo-local Stryker wiring (break null, report paths, command/script equality, devDependency) |
 | `.github/workflows/ci.yml` | PR checks (see table above) |
 | `.github/workflows/main-validation.yml` | Push-to-main validation (skip-check + validate) |
 | `.github/workflows/release.yml` | The kit caller: the release-PR arm and the tag/release arm (SHA-pinned, AzDO #2962) + the canary-gated publish job |
+| `.github/workflows/mutation-report.yml` | The kit caller: the advisory StrykerJS mutation report on every PR (SHA-pinned, AzDO #2963) |
 | `.github/workflows/security.yml` | gitleaks 8.30.1 full-history scan (checksum-verified) |
 | `.github/workflows/actionlint.yml` | actionlint 1.7.12 over all workflows on every PR (digest-verified download) |
 | `.github/CODEOWNERS` | Owner routing for the guarded paths (see Repository controls) |
@@ -377,7 +379,28 @@ npm test               # behavioral tests (node:test via tsx)
 npm run check          # typecheck + compile + syntax + license + tarball gates
 npm run hygiene        # secret + lint-class scan over the committed tree
 npm run ci             # the full CI gate set: check + test + hygiene
+npm run mutation       # the StrykerJS mutation report (advisory; AzDO #2963 phase 1)
 ```
+
+### Mutation testing (advisory report, AzDO #2963 phase 1)
+
+Every pull request runs the kit's mutation report (`.github/workflows/mutation-report.yml`,
+calling the shared kit's reusable workflow, SHA-pinned): StrykerJS mutates
+`src/**/*.ts` and runs the `test:mutation` suite (the fast logic suites -
+`config`, `name-lookup`, `registry-sync`, `loud-failure`) once per mutant, then
+publishes the mutation score, the surviving-mutant table and the full JSON/HTML
+reports to the job summary and the `mutation-report` artifact. The run is
+advisory: `stryker.config.json` sets `thresholds.break` to `null`, the check is
+not in the verdict gate's required list, and a low score never fails a pull
+request. It exists to enumerate the surviving mutants automatically instead of
+every judge panel hand-probing for them; a minimum-score gate is the AzDO item's
+phase 2 and lands only once scores stabilize. Run it locally with `npm run mutation`.
+Measured baseline on the introduced surface (macOS arm64, node 22, concurrency 3):
+score 51.62% over 1606 mutants in 46.5 minutes - read it as a floor for the code
+the excluded heavy suites exercise (`title-enrichment-failures`, `inbox-failures`
+kill many of those survivors in reality; the per-mutant command price keeps them
+out for now, and widening the command is the declared follow-up). CI publishes
+the authoritative per-PR score.
 
 Tests are isolated through the `SESSION_REGISTRY_SYNC_STATE_DIR` override:
 each test points the plugin core at a fresh temp state dir, so the suite makes
