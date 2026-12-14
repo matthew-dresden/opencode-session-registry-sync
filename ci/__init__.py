@@ -1,7 +1,8 @@
-"""Release pipeline helper package for opencode-session-registry-sync.
+"""Commit-hygiene checks for opencode-session-registry-sync: conventional-commit PR-title
+validation, release-commit detection, and version-immutability scanning.
 
-Adapted from the prose-style release pipeline (github.com/matthew-dresden/prose-style),
-with the version-bearing files changed from pyproject.toml/SKILL.md to package.json.
-The conventional-commit rules, bump ranking, and changelog sections are identical
-to the prose-style logic.
+The PR-title tables are identical to the prose-style release pipeline's
+(github.com/matthew-dresden/prose-style). Version calculation, changelog
+generation, release-branch publishing, and tagging moved to the shared
+opencode-release-kit (AzDO #2962).
 """
