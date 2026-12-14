@@ -283,7 +283,7 @@ describe("README documents the repository controls without overstating them", ()
   it("names the actionlint check and every check the PR workflows report", () => {
     const text = readmeSection()
     assert.ok(text.includes("`actionlint`"))
-    for (const workflow of ["ci.yml", "security.yml", "actionlint.yml", "verdict-gate.yml"]) {
+    for (const workflow of ["ci.yml", "security.yml", "actionlint.yml", "verdict-gate.yml", "mutation-report.yml"]) {
       const source = readFileSync(join(repoRoot, ".github/workflows", workflow), "utf8")
       const jobs = [...(source.split(/^jobs:\s*$/m)[1] ?? "").matchAll(/^ {2}([a-z][\w-]*):\s*$/gm)].map(
         (match) => match[1] ?? "",
@@ -403,7 +403,7 @@ describe("the verdict gate's required-checks input mirrors the reported checks",
   it("the gate requires exactly the reported checks minus the documented exclusions", () => {
     const workflowDir = join(repoRoot, ".github/workflows")
     const emitted = new Set<string>()
-    for (const workflow of ["ci.yml", "security.yml", "actionlint.yml", "verdict-gate.yml"]) {
+    for (const workflow of ["ci.yml", "security.yml", "actionlint.yml", "verdict-gate.yml", "mutation-report.yml"]) {
       const source = readFileSync(join(workflowDir, workflow), "utf8")
       const jobsBlock = source.split(/^jobs:\s*$/m)[1] ?? ""
       for (const match of jobsBlock.matchAll(/^ {2}([a-z][\w-]*):\s*$/gm)) emitted.add(match[1] ?? "")
@@ -414,8 +414,11 @@ describe("the verdict gate's required-checks input mirrors the reported checks",
     }
     // The gate cannot attest itself (its own run is in flight while it runs);
     // version-immutability is skipped by design for release-bot PRs, so no
-    // verdict could attest it there.
-    const exclusions = new Set(["version-immutability", "verdict-gate"])
+    // verdict could attest it there; mutation-report is advisory by design
+    // (AzDO #2963 phase 1 - the score never gates a pull request until the
+    // item's phase 2 makes a minimum kill-rate required once scores
+    // stabilize; flipping it means removing THIS exclusion consciously).
+    const exclusions = new Set(["version-immutability", "verdict-gate", "mutation-report"])
     const expected = [...emitted].filter((name) => !exclusions.has(name)).sort()
     assert.deepEqual(gateRequiredChecks().sort(), expected)
   })
