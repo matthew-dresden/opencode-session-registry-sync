@@ -349,7 +349,7 @@ Security gates:
 | `scripts/tarball-policy.mjs` | Tarball policy: member allowlist (`ALLOWED_MEMBERS`; any other member fails) and secret-leak patterns |
 | `scripts/security/install-hooks.sh` | Installs `.githooks/` via `core.hooksPath` (prepare wiring) |
 | `ci/` | The checks the pull-request gate runs locally (PR-title validation, release-commit detection, version-immutability scanning) |
-| `tests/release-caller.test.ts` | The release caller's shape tests: kit pin, kit-ref equality, named-secrets surface, triggers + `permissions: {}`, canary-gated publish path, superseded-machinery removal |
+| `tests/release-caller.test.ts` | The release caller's shape tests: kit pin, kit-ref equality, named-secrets surface, triggers + `permissions: {}`, canary-gated publish path, superseded-machinery removal; plus the workflow YAML-safety guard ported from the retired release-branch suite (every workflow's inline plain `run:` scalars; the silently-misparsed scalar class actionlint does not cover) |
 | `.github/workflows/ci.yml` | PR checks (see table above) |
 | `.github/workflows/main-validation.yml` | Push-to-main validation (skip-check + validate) |
 | `.github/workflows/release.yml` | The kit caller: the release-PR arm and the tag/release arm (SHA-pinned, AzDO #2962) + the canary-gated publish job |
