@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -66,4 +66,58 @@ describe("the Release workflow caller (the kit's release automation, SHA-pinned)
       assert.equal(existsSync(join(repoRoot, superseded)), false, `${superseded} is superseded by the kit's release workflow`)
     }
   })
+})
+
+// Ported unchanged from the retired release-branch suite (AzDO #2962 moved the
+// release pipeline into the shared kit; the YAML-safety guard is workflow-wide
+// and stays): it scans every workflow's inline plain `run:` scalars, the
+// silently-misparsed scalar class actionlint does not cover.
+
+/**
+ * Inline plain-scalar `run:` values that YAML cannot parse: `: ` starts a
+ * mapping value and ` #` starts a comment. Block scalars (`|`, `>`) and quoted
+ * values are exempt. Returns one description per offending line.
+ */
+function unsafePlainRunScalars(text: string): string[] {
+  const offenders: string[] = []
+  text.split("\n").forEach((line, index) => {
+    if (line.trim().startsWith("#")) return
+    const match = /^\s*(?:- )?run:\s*(.*)$/.exec(line)
+    if (!match) return
+    const value = (match[1] ?? "").trimEnd()
+    if (value === "" || "|>\"'".includes(value[0] ?? "")) return
+    if (value.includes(": ") || value.includes(" #")) offenders.push(`line ${index + 1}: ${value}`)
+  })
+  return offenders
+}
+
+const workflowsDir = join(repoRoot, ".github/workflows")
+const workflowFiles = readdirSync(workflowsDir)
+  .filter((name) => name.endsWith(".yml"))
+  .sort()
+
+describe("workflow YAML safety", () => {
+  it("the guard flags a plain run scalar containing ': ' or ' #' and passes safe forms", () => {
+    const cases: [string, number][] = [
+      ['        run: python3 -m x --message "chore(release): v1"', 1],
+      ["        run: echo hi # trailing comment", 1],
+      ["      - run: echo a: b", 1],
+      ['        run: python3 -m x --tag "${TAG}"', 0],
+      ["        run: |", 0],
+      ["        run: >-", 0],
+      ['        run: "echo a: b"', 0],
+      ["        run: 'echo a: b'", 0],
+      ["        # run: echo a: b", 0],
+    ]
+    for (const [line, expected] of cases) {
+      assert.equal(unsafePlainRunScalars(line).length, expected, line)
+    }
+  })
+
+  for (const name of workflowFiles) {
+    it(`${name}: no inline plain run scalar contains ': ' or ' #'`, () => {
+      const text = readFileSync(join(workflowsDir, name), "utf8")
+      assert.deepEqual(unsafePlainRunScalars(text), [])
+    })
+  }
 })
