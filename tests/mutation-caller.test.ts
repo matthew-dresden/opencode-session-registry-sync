@@ -85,6 +85,7 @@ describe("the repo-local Stryker wiring (the caller wiring requirements)", () =>
   })
 
   it("declares @stryker-mutator/core as a devDependency (the kit workflow installs with npm ci)", () => {
+    assert.ok(pkg.devDependencies["@stryker-mutator/core"], "@stryker-mutator/core devDependency is missing (the kit workflow installs it with npm ci)")
     assert.match(pkg.devDependencies["@stryker-mutator/core"], /^\^10\./)
     assert.equal(pkg.scripts["mutation"], "stryker run", "the kit workflow's run step invokes npm run mutation - dropping the script must fail here, not only in CI")
   })
