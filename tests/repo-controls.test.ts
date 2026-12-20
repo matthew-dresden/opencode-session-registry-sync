@@ -423,17 +423,13 @@ describe("the verdict gate's required-checks input mirrors the reported checks",
     assert.deepEqual(gateRequiredChecks().sort(), expected)
   })
 
-  it("comment re-runs stay guarded to pull-request comments", () => {
-    const source = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
-    assert.match(source, /github\.event\.issue\.pull_request != null/)
-  })
-
-  it("rides pull_request with the push types; the platform-blocked pull_request_target is gone", () => {
+  it("the gate never skips: sole pull_request trigger with the push types plus labeled, no issue_comment re-run, no job-level if", () => {
     const source = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
     const code = source.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n")
-    assert.match(source, /^on:\n {2}pull_request:\n {4}types: \[opened, synchronize, reopened\]\n {2}issue_comment:\n {4}types: \[created, edited\]$/m, "the pull_request trigger with push types and the guarded issue_comment re-run are missing")
+    assert.match(source, /^on:\n {2}pull_request:\n {4}types: \[opened, synchronize, reopened, labeled\]$/m, "the sole pull_request trigger with the labeled green-flip type is missing")
+    assert.doesNotMatch(code, /issue_comment/, "the privileged issue_comment re-run is retired by the trigger redesign")
     assert.doesNotMatch(code, /pull_request_target/, "pull_request_target is platform-blocked and must not be a live trigger")
-    assert.match(source, /github\.event_name == 'pull_request' \|\| github\.event\.issue\.pull_request != null/, "the job's event-name guard must match the pull_request trigger")
+    assert.doesNotMatch(code, /^ {4}if:/m, "the gate never skips: a job-level if would report Success while skipped")
   })
 
   it("the gate job grants exactly the composite's API reads, declared at the job level", () => {
