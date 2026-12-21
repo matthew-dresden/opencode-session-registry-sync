@@ -1,8 +1,8 @@
 /**
  * Repository-controls tests: CODEOWNERS, the pull request template's verdict
  * gate, the README "Repository controls" section, the shape of the actionlint
- * workflow, the verdict gate's required-checks input mirror, and the
- * every-workflow uses: pin check.
+ * workflow, the shape of the Dependabot auto-merge workflow, the verdict
+ * gate's required-checks input mirror, and the every-workflow uses: pin check.
  *
  * Everything is read from the committed files, so a missing file or a drifted
  * statement fails here with a clear message.
@@ -89,8 +89,8 @@ function workflowStep(workflow: string, opener: RegExp): string {
 }
 
 /** Workflow text with comment lines removed, so assertions cannot be satisfied by a comment. */
-function workflowCode(): string {
-  return readFileSync(workflowPath, "utf8")
+function workflowCode(path: string = workflowPath): string {
+  return readFileSync(path, "utf8")
     .split("\n")
     .filter((line) => !line.trim().startsWith("#"))
     .join("\n")
@@ -390,6 +390,29 @@ describe("actionlint workflow shape", () => {
     assert.notEqual(step, "")
     assert.match(step, /shell: bash/)
     assert.match(step, /run: \.\/actionlint -color/)
+  })
+})
+
+describe("Dependabot Auto-merge workflow shape", () => {
+  const dependabotWorkflowPath = join(repoRoot, ".github/workflows/dependabot-auto-merge.yml")
+  const codeText = (): string => workflowCode(dependabotWorkflowPath)
+
+  it("the file exists", () => {
+    assert.equal(existsSync(dependabotWorkflowPath), true)
+  })
+
+  it("declares contents and pull-requests write, and nothing else", () => {
+    const text = codeText()
+    assert.equal((text.match(/^\s*permissions:/gm) ?? []).length, 1)
+    assert.match(text, /^permissions:\n {2}contents: write\n {2}pull-requests: write\n(?=\S|\n|$)/m)
+  })
+
+  it("mints no App token and reads no secret other than the workflow GITHUB_TOKEN", () => {
+    const text = codeText()
+    assert.doesNotMatch(text, /create-github-app-token/, "an App mint reads secrets that are empty on a Dependabot-triggered run")
+    assert.doesNotMatch(text, /app-token/, "no App-token step may feed a command")
+    const secretRefs = [...new Set([...text.matchAll(/secrets\.[A-Za-z_][A-Za-z0-9_]*/g)].map((match) => match[0]))]
+    assert.deepEqual(secretRefs, ["secrets.GITHUB_TOKEN"])
   })
 })
 
