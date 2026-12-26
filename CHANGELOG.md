@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.3.0] - 2026-12-26
+
+### Maintenance
+
+- pin every action to a commit SHA and align the verdict gate's required checks (AzDO #3114) (#43)
+- port the never-skip gate redesign (pull_request-only, kit pin 9971afac) (#41)
+- the verdict-gate resolve-test steps ride GITHUB_TOKEN, not the anonymous quota (the csm #34 precedent shape) (#36)
+- bind the kit pin - advance to fc6b650 and add the gate-pin binding test (zai #33 adjudication follow-up) (#35)
+- the kit caller for the advisory mutation score per PR (AzDO #2963) (#34)
+- the kit caller grants its nested jobs' contents:read request (AzDO #2961) (#33)
+- the release flow rides the shared kit's reusable workflow (AzDO #2962) (#32)
+- v1.2.0 (#30)
+- add the release kit verdict gate caller (AzDO #2979) (#28)
+
 ## [1.2.0] - 2026-12-14
 
 ### Maintenance
