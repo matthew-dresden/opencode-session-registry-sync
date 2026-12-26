@@ -1,14 +1,15 @@
 /**
  * Repository-controls tests: CODEOWNERS, the pull request template's verdict
- * gate, the README "Repository controls" section, and the shape of the
- * actionlint workflow.
+ * gate, the README "Repository controls" section, the shape of the actionlint
+ * workflow, the shape of the Dependabot auto-merge workflow, the verdict
+ * gate's required-checks input mirror, and the every-workflow uses: pin check.
  *
  * Everything is read from the committed files, so a missing file or a drifted
  * statement fails here with a clear message.
  */
 
 import assert from "node:assert/strict"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
@@ -88,8 +89,8 @@ function workflowStep(workflow: string, opener: RegExp): string {
 }
 
 /** Workflow text with comment lines removed, so assertions cannot be satisfied by a comment. */
-function workflowCode(): string {
-  return readFileSync(workflowPath, "utf8")
+function workflowCode(path: string = workflowPath): string {
+  return readFileSync(path, "utf8")
     .split("\n")
     .filter((line) => !line.trim().startsWith("#"))
     .join("\n")
@@ -392,7 +393,30 @@ describe("actionlint workflow shape", () => {
   })
 })
 
-describe("the verdict gate's required-checks input mirrors the reported checks", () => {
+describe("Dependabot Auto-merge workflow shape", () => {
+  const dependabotWorkflowPath = join(repoRoot, ".github/workflows/dependabot-auto-merge.yml")
+  const codeText = (): string => workflowCode(dependabotWorkflowPath)
+
+  it("the file exists", () => {
+    assert.equal(existsSync(dependabotWorkflowPath), true)
+  })
+
+  it("declares contents and pull-requests write, and nothing else", () => {
+    const text = codeText()
+    assert.equal((text.match(/^\s*permissions:/gm) ?? []).length, 1)
+    assert.match(text, /^permissions:\n {2}contents: write\n {2}pull-requests: write\n(?=\S|\n|$)/m)
+  })
+
+  it("mints no App token and reads no secret other than the workflow GITHUB_TOKEN", () => {
+    const text = codeText()
+    assert.doesNotMatch(text, /create-github-app-token/, "an App mint reads secrets that are empty on a Dependabot-triggered run")
+    assert.doesNotMatch(text, /app-token/, "no App-token step may feed a command")
+    const secretRefs = [...new Set([...text.matchAll(/secrets\.[A-Za-z_][A-Za-z0-9_]*/g)].map((match) => match[0]))]
+    assert.deepEqual(secretRefs, ["secrets.GITHUB_TOKEN"])
+  })
+})
+
+describe("the verdict gate's required-checks input lists the emitted checks minus the documented exclusions plus the CodeQL default-setup Analyze (...) contexts", () => {
   const gateRequiredChecks = () => {
     const source = readFileSync(join(repoRoot, ".github/workflows/verdict-gate.yml"), "utf8")
     const match = /^ *required-checks: "([^"]+)"/m.exec(source)
@@ -400,7 +424,7 @@ describe("the verdict gate's required-checks input mirrors the reported checks",
     return (match[1] ?? "").split(",").map((name) => name.trim()).filter((name) => name !== "")
   }
 
-  it("the gate requires exactly the reported checks minus the documented exclusions", () => {
+  it("the gate lists exactly the emitted checks minus the documented exclusions plus the CodeQL default-setup Analyze (...) contexts", () => {
     const workflowDir = join(repoRoot, ".github/workflows")
     const emitted = new Set<string>()
     for (const workflow of ["ci.yml", "security.yml", "actionlint.yml", "verdict-gate.yml", "mutation-report.yml"]) {
@@ -417,10 +441,25 @@ describe("the verdict gate's required-checks input mirrors the reported checks",
     // verdict could attest it there; mutation-report is advisory by design
     // (AzDO #2963 phase 1 - the score never gates a pull request until the
     // item's phase 2 makes a minimum kill-rate required once scores
-    // stabilize; flipping it means removing THIS exclusion consciously).
+    // stabilize; flipping it means removing THIS exclusion consciously). The
+    // Analyze (...) contexts are platform-emitted by CodeQL default setup and
+    // are declared in codeqlRequiredChecks below.
     const exclusions = new Set(["version-immutability", "verdict-gate", "mutation-report"])
-    const expected = [...emitted].filter((name) => !exclusions.has(name)).sort()
+    // CodeQL default setup emits these check runs from the platform's
+    // configuration, not from a workflow file; main's branch protection
+    // requires them, so the gate's verdict must attest them too. The CodeQL
+    // summary check stays out: it concludes neutral on some release-bot pull
+    // requests, and the gate action refuses every conclusion but success.
+    const codeqlRequiredChecks = ["Analyze (actions)", "Analyze (javascript-typescript)", "Analyze (python)"]
+    const expected = [...emitted].filter((name) => !exclusions.has(name)).concat(codeqlRequiredChecks).sort()
     assert.deepEqual(gateRequiredChecks().sort(), expected)
+  })
+
+  it("the gate does not list the contexts it cannot attest by construction (itself, version-immutability, CodeQL)", () => {
+    const gate = gateRequiredChecks()
+    for (const name of ["verdict-gate", "version-immutability", "CodeQL"]) {
+      assert.ok(!gate.includes(name), `the gate must not list ${name}`)
+    }
   })
 
   it("the gate never skips: sole pull_request trigger with the push types plus labeled, no issue_comment re-run, no job-level if", () => {
@@ -447,5 +486,37 @@ describe("the verdict gate's required-checks input mirrors the reported checks",
       ["permissions:", "contents: read", "pull-requests: read", "checks: read"],
       "the job must grant exactly contents: read, pull-requests: read, checks: read - no fourth permission, nothing removed",
     )
+  })
+})
+
+describe("every workflow action is pinned to a commit SHA (AzDO #3114)", () => {
+  const workflowDir = join(repoRoot, ".github/workflows")
+  const workflowFiles = (): string[] =>
+    readdirSync(workflowDir)
+      .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+      .sort()
+  const readWorkflowFile = (name: string): string => readFileSync(join(workflowDir, name), "utf8")
+  const PINNED_USES = /^\s*(?:- )?uses:\s*[\w./-]+@[0-9a-f]{40}\s+#\s+\S/
+  const USES_KEY = /(?:^|[{,\s])["']?uses["']?\s*:/
+  const TAG_REF = /[\w.-]+\/[\w./-]+@(?:v\d[\w.-]*|main|master)\b/
+
+  it("every uses: in every .yml and .yaml workflow is a block-style <action>@<40-hex sha> followed by a trailing comment, and no tag-form action reference remains", () => {
+    const offenders: string[] = []
+    let examined = 0
+    for (const file of workflowFiles()) {
+      readWorkflowFile(file)
+        .split("\n")
+        .forEach((line, index) => {
+          if (line.trimStart().startsWith("#")) return
+          const code = line.replace(/\s+#.*$/, "")
+          if (USES_KEY.test(code)) {
+            examined += 1
+            if (!PINNED_USES.test(line)) offenders.push(`${file}:${index + 1}: ${line.trim()}`)
+          }
+          if (TAG_REF.test(code)) offenders.push(`${file}:${index + 1}: tag-form action reference: ${line.trim()}`)
+        })
+    }
+    assert.ok(examined > 0, "no uses: lines found under .github/workflows")
+    assert.deepEqual(offenders, [])
   })
 })

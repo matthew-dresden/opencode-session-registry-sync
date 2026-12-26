@@ -9,13 +9,22 @@ name: Dependabot Auto-merge
 # pull requests are refused: auto-merge never arms on a draft. Every
 # merge command in this file carries --auto; a bare merge could fire on
 # a red pull request and is forbidden.
+#
+# The run acts on the workflow's own GITHUB_TOKEN and mints no App token.
+# On a Dependabot-triggered pull_request run the repository's App-credential
+# secrets are empty, so an App mint fails there by construction, and these
+# runs have no need for the App's broader identity. On such a run the
+# GITHUB_TOKEN is read-only by default; the permissions block below raises
+# it, the documented resolution for same-repository Dependabot pull
+# requests.
 
 on:
   pull_request:
     types: [opened, reopened, ready_for_review, synchronize]
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
 
 concurrency:
   group: dependabot-auto-merge-${{ github.event.pull_request.number }}
@@ -28,18 +37,11 @@ jobs:
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       !github.event.pull_request.draft
     steps:
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-
       - name: Check auto-merge state
         id: state
         shell: bash
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
           enabled="$(gh pr view '${{ github.event.pull_request.number }}'
           --repo '${{ github.repository }}' --json autoMergeRequest
@@ -50,7 +52,7 @@ jobs:
         if: steps.state.outputs.already_enabled == 'false'
         shell: bash
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
           gh pr merge --auto --squash
           --repo '${{ github.repository }}'
