@@ -305,6 +305,16 @@ Release flow:
    move an existing tag.
 3. A canary-gated `publish` job can later publish to GitHub Packages, but only
    on explicit `workflow_dispatch` with `REGISTRY_READY == 'true'`.
+4. The post-Dependabot-merge trigger (AzDO #3249): when Dependabot's
+   auto-merge lands a pull request,
+   `.github/workflows/dependabot-auto-merge.yml` emits a `release-merge`
+   `repository_dispatch`, and `.github/workflows/release-dispatch-listener.yml`
+   wakes - its gate job (the `release-custody` custody reference) validates
+   the payload, and the call job invokes the kit's release workflow at the
+   pinned sha, refreshing the same release PR as step 1. The emission is
+   gated to merged Dependabot pull requests merged by automation only, and
+   the dispatch path can refresh a release PR but can never mint a tag.
+   Pinned by `tests/release-dispatch.test.ts`.
 
 Caller contract (pinned by `tests/release-caller.test.ts`): the caller pins
 the kit's main commit SHA and restates the same SHA as the required `kit-ref`
