@@ -401,10 +401,17 @@ describe("Dependabot Auto-merge workflow shape", () => {
     assert.equal(existsSync(dependabotWorkflowPath), true)
   })
 
-  it("declares contents and pull-requests write, and nothing else", () => {
+  it("declares contents and pull-requests write at the workflow level, plus the emission job's own contents: write block, and nothing else", () => {
     const text = codeText()
-    assert.equal((text.match(/^\s*permissions:/gm) ?? []).length, 1)
+    // The workflow-level block (line-start, zero indent) stays exactly the
+    // Dependabot pair; the release-emission job (AzDO #3249) carries the one
+    // job-level block - exactly the dispatch POST's contents: write
+    // requirement, replacing the inherited set so the inherited
+    // pull-requests: write never reaches that job.
+    assert.equal((text.match(/^permissions:/gm) ?? []).length, 1)
     assert.match(text, /^permissions:\n {2}contents: write\n {2}pull-requests: write\n(?=\S|\n|$)/m)
+    const jobBlocks = text.match(/^ {4}permissions:\n {6}contents: write\n(?! {6}[\w-]+:)/gm) ?? []
+    assert.equal(jobBlocks.length, 1, "exactly one job-level permissions block: the emission job's contents: write, and nothing deeper beside it")
   })
 
   it("mints no App token and reads no secret other than the workflow GITHUB_TOKEN", () => {
@@ -441,10 +448,13 @@ describe("the verdict gate's required-checks input lists the emitted checks minu
     // verdict could attest it there; mutation-report is advisory by design
     // (AzDO #2963 phase 1 - the score never gates a pull request until the
     // item's phase 2 makes a minimum kill-rate required once scores
-    // stabilize; flipping it means removing THIS exclusion consciously). The
-    // Analyze (...) contexts are platform-emitted by CodeQL default setup and
-    // are declared in codeqlRequiredChecks below.
-    const exclusions = new Set(["version-immutability", "verdict-gate", "mutation-report"])
+    // stabilize; flipping it means removing THIS exclusion consciously); the
+    // release emission (AzDO #3249) acts only on a closed+merged Dependabot
+    // pull request, so it is skipped on every open pull request - and the
+    // gate refuses every conclusion but success, so a skipped conclusion
+    // must never be required. The Analyze (...) contexts are platform-emitted
+    // by CodeQL default setup and are declared in codeqlRequiredChecks below.
+    const exclusions = new Set(["version-immutability", "verdict-gate", "mutation-report", "emit-release-dispatch"])
     // CodeQL default setup emits these check runs from the platform's
     // configuration, not from a workflow file; main's branch protection
     // requires them, so the gate's verdict must attest them too. The CodeQL
